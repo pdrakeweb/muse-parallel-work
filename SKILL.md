@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.3.2"
+version: "0.3.3"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -59,7 +59,16 @@ description: >
   and clickable governor-artifact detail. Version 0.3.2: agent sessions light/local, total/light 25 with load guard; remote_build 10 only actual compile/test/OTA/flash/deploy/remote-SSH execution via transient remote-lease/release; local build 3; labels Build remote | local, Light, Total. Version 0.3.1 adds the
   direct build/OTA rule: single chat-agent-direct commands record a
   slot via `direct-build` before execution; remote consumes
-  remote_build only (10 remote + 3 local example).
+  remote_build only (10 remote + 3 local example). Version 0.3.3
+  fixes absent-worker reconciliation: a snapshot omission interrupts
+  a running worker only when the snapshot attests completeness
+  (`complete: true`, global unfiltered listing, fresh
+  `generated_at`), the worker is past the 60-minute blanket, no
+  heartbeat (tracker checkpoint, `worker-heartbeat`, or
+  `remote-heartbeat`) is fresh, and the absence is sustained past
+  `running_absent_minutes` from first observation. Incomplete
+  snapshots never reap; direct-build workers are never reaped for
+  absence; held reaps are reported as `absent_held` with reasons.
   Includes the AGENTS.md template that teaches agents the rules, plus a
   templates pack (janitor cron body, refill cron body, install
   checklist).
@@ -260,14 +269,22 @@ the operating summary.
    coordinator bundle. Add `--depends-on <id>` for ordering.
 3. **Snapshot.** Take the current worker list from your platform's
    sub-agent listing and save it as JSON:
-   `{"agents":[{"agent_id":..., "status":...}], "cron_active":[...]}`.
+   `{"agents":[{"agent_id":..., "status":...}], "cron_active":[...],
+   "complete":true, "generated_at":<epoch seconds>}`.
    List in `cron_active` the scheduled jobs currently running, by the
    names used in `limits.yaml`'s `cron_reservations`, so their
-   light-equivalents are counted.
+   light-equivalents are counted. Set `complete: true` **only** when
+   the listing enumerates every live worker that could own a running
+   item (global, unfiltered, untruncated). A per-chat, filtered, or
+   otherwise partial listing must omit `complete` (or set it false):
+   an incomplete snapshot still admits and closes out explicit
+   done/failed sightings, but its omissions never interrupt a running
+   worker. When in doubt, leave it incomplete — reap nothing.
 4. **Admit.** `python3 <governor-dir>/governor.py admit --snapshot <file>`
    — one admission pass under the lock: reconcile the snapshot (finished
-   workers close out, absent workers past TTL are interrupted, stale
-   reservations reaped), apply cron reservations and the load
+   workers close out; absent workers are interrupted only under the
+   sustained-absence rules in Recovery; stale reservations reaped),
+   apply cron reservations and the load
    circuit-breaker, promote in priority order skipping items that don't
    fit.
 5. **Spawn only the admitted items.** After each spawn record
@@ -348,10 +365,27 @@ Tests: `test_brief_lint.py` (`python3 -m unittest test_brief_lint`).
 
 ### Recovery
 
-- A `running` item whose worker is absent from the snapshot past the TTL
-  (10 min) is marked **interrupted**. Resumable items auto-requeue at
-  their original class (max 2 attempts) per their checkpoint/resume
-  markers; others surface to the owner chat.
+- A `running` item whose worker is absent from a snapshot is marked
+  **interrupted** only when every gate passes (v0.3.3): the snapshot
+  attests `complete: true` and is fresh, the item started more than
+  60 minutes ago, no heartbeat is fresh (tracker checkpoint,
+  `worker-heartbeat`, or `remote-heartbeat`), and the absence is
+  sustained — a first complete omission only stamps `absent_since`,
+  and interruption requires a later complete omission at least
+  `running_absent_minutes` (10 in the template) after that stamp.
+  An incomplete or stale snapshot never reaps anyone; direct-build
+  workers (`direct:*`, which never appear in a listing) are never
+  reaped for absence; `unknown` status counts as absence, not
+  failure. Held items come back in the admit result as `absent_held`
+  with the reason (`snapshot_incomplete`, `snapshot_stale`,
+  `young_worker`, `direct_worker`, `absent_grace`). Explicit
+  done/failed statuses are positive sightings and close an item at
+  any age. Resumable items auto-requeue at their original class
+  (max 2 attempts) per their checkpoint/resume markers; others
+  surface to the owner chat. (Why: in the reference deployment a
+  running worker was interrupted twice at ~10 minutes old for
+  snapshot absence while actually running — absence had been
+  measured from `started_at` and any omission treated as proof.)
 - An `admitted` item never started within the stale-reservation TTL
   (5 min) returns to `queued` and its budgets are released.
 - `state.json` torn or unparsable → rebuild from `queue.jsonl` (damage is
@@ -674,12 +708,21 @@ nothing**.
     protected;
   - explicit liveness evidence for its worker id is supplied;
   - its linked Work Tracker entry carries a **checkpoint younger than
-    10 minutes** — see "Checkpoint heartbeats" below.
-- An unprotected running worker is omitted from the snapshot, and the
-  ordinary reconcile rule decides: absent past the running-absent TTL
-  (`running_absent_minutes`; 10 in the template) the item is marked
-  `interrupted`, and the requeue step returns it to `queued` under the
-  attempt cap. Chat-owned entries are reconciled by exactly the same
+    10 minutes** — see "Checkpoint heartbeats" below;
+  - it carries a fresh `worker-heartbeat` / `remote-heartbeat` on the
+    item itself, or it is a direct-build item (its worker never
+    appears in any listing).
+- An unprotected running worker is omitted from the snapshot. The
+  janitor snapshot attests `complete: true` in the reconcile sense —
+  every running item was evaluated against the protections above —
+  but reconcile still requires sustained absence: the first omission
+  stamps `absent_since` and holds (`absent_grace` in the admit
+  result's `absent_held`); only an omission at least
+  `running_absent_minutes` (10 in the template) later marks the item
+  `interrupted`, and the requeue step returns it to `queued` under
+  the attempt cap. The 60-minute blanket is enforced in reconcile
+  itself, so chat passes with partial snapshots cannot reap young
+  workers either. Chat-owned entries are reconciled by exactly the same
   rules — that is what fixes the phantom-entry problem (the three stale
   entries that held slots for ~16 hours on Oct 20–21, 2026).
 - Every reap is logged with its evidence. Ambiguous evidence leaves the

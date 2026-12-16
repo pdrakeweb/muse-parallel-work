@@ -24,6 +24,9 @@ budgets:
   build_slots: 3
   light_slots: 25
   total_workers: 25
+  # Dedicated urgent slots (broken-build fixes, user-marked urgent,
+  # security, human-waiting only); independent of the caps above.
+  urgent_slots: 2
 aging:
   promote_after_minutes: 60
   cap_class: P2
@@ -39,6 +42,9 @@ circuit_breaker:
   light_loadavg_threshold: 12.0
 reservations:
   admitted_stale_minutes: 5
+  # Sustained-absence duration before a running worker may be
+  # interrupted: measured from first omission in a complete snapshot
+  # (absent_since), never from started_at. See SKILL.md Recovery.
   running_absent_minutes: 10
 # Cron reservations: light-equivalents counted as occupied while the named
 # scheduled job is active. The keys are YOUR deployment's job names — the

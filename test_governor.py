@@ -27,6 +27,14 @@ def running_snapshot(*agent_ids):
             "cron_active": []}
 
 
+def complete_snapshot(now, *agents):
+    """A snapshot attesting it enumerates every live worker — the only
+    kind whose omissions may reap (Dec 16, 2026 absent-worker fix).
+    agents are (agent_id, status) pairs."""
+    return {"agents": [{"agent_id": a, "status": st} for a, st in agents],
+            "cron_active": [], "complete": True, "generated_at": now}
+
+
 class GovernorCase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="gov-test-")
@@ -210,17 +218,30 @@ class TestReservations(GovernorCase):
         self.assertGreater(self.items()[iid]["admitted_at"], old_admitted_at)
 
     def test_running_worker_absent_becomes_interrupted(self):
+        # Dec 16, 2026 contract: absence reaps only from a complete
+        # snapshot, only past the 60-minute blanket, and only when
+        # sustained past running_absent_minutes from first observation.
         iid = self.enqueue("doomed worker")["id"]
         self.admit(now=T0)
         gov.do_started(self.store, iid, "w-gone", now=T0)
-        out = self.admit(now=T0 + 5 * 60)  # absent but within grace
+        out = self.admit(now=T0 + 11 * 60)  # incomplete snapshot: no reap
         self.assertEqual(out["interrupted"], [])
-        out = self.admit(now=T0 + 11 * 60)  # absent past 10 min
+        out = self.admit(snapshot=complete_snapshot(T0 + 11 * 60),
+                         now=T0 + 11 * 60)  # complete but young: held
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(out["absent_held"],
+                         [{"id": iid, "reason": "young_worker"}])
+        out = self.admit(snapshot=complete_snapshot(T0 + 61 * 60),
+                         now=T0 + 61 * 60)  # first old omission: grace
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(out["absent_held"][0]["reason"], "absent_grace")
+        out = self.admit(snapshot=complete_snapshot(T0 + 72 * 60),
+                         now=T0 + 72 * 60)  # sustained absence: reap
         self.assertEqual(out["interrupted"], [iid])
         self.assertEqual(self.items()[iid]["state"], "interrupted")
         # The freed slot admits new work in the same pass.
-        nxt = self.enqueue("next up", now=T0 + 11 * 60)["id"]
-        out = self.admit(now=T0 + 11 * 60)
+        nxt = self.enqueue("next up", now=T0 + 72 * 60)["id"]
+        out = self.admit(now=T0 + 72 * 60)
         self.assertIn(nxt, out["admitted"])
 
     def test_cron_reservation_consumes_light_budget(self):
@@ -504,12 +525,23 @@ class TestCheckpoints(GovernorCase):
         self.assertEqual(out["interrupted"], [])
         self.assertEqual(self.items()[iid]["state"], "running")
         # Control: the same worker without checkpoint evidence is
-        # interrupted by the running-absent TTL in the same pass shape.
+        # held for the absent grace on first omission, then
+        # interrupted once the absence is sustained past the TTL.
         iid2 = self._running_old("no heartbeat", tracker_ref=73)
         snap2 = gov.build_janitor_snapshot(self.store, now=self.NOW,
                                            checkpoints={})
         out2 = gov.do_admit(self.store, snap2, now=self.NOW, load1=1.0)
-        self.assertIn(iid2, out2["interrupted"])
+        self.assertNotIn(iid2, out2["interrupted"])
+        self.assertIn({"id": iid2, "reason": "absent_grace",
+                       "absent_since": self.NOW,
+                       "eligible_at": self.NOW + 600},
+                      out2["absent_held"])
+        snap3 = gov.build_janitor_snapshot(self.store,
+                                           now=self.NOW + 11 * 60,
+                                           checkpoints={})
+        out3 = gov.do_admit(self.store, snap3, now=self.NOW + 11 * 60,
+                            load1=1.0)
+        self.assertIn(iid2, out3["interrupted"])
 
     def test_tracker_ref_recorded_at_enqueue_and_started(self):
         iid = self.enqueue("linked at enqueue", tracker_ref="72")["id"]
@@ -720,13 +752,17 @@ class TestRequeueInterrupted(GovernorCase):
         iid = self.enqueue(title, now=start_at)["id"]
         self.admit(now=start_at)
         gov.do_started(self.store, iid, "w-" + iid, now=start_at)
-        out = self.admit(now=start_at + 11 * 60)  # absent past TTL
+        # Sustained absence from complete snapshots past the blanket.
+        self.admit(snapshot=complete_snapshot(start_at + 61 * 60),
+                   now=start_at + 61 * 60)
+        out = self.admit(snapshot=complete_snapshot(start_at + 72 * 60),
+                         now=start_at + 72 * 60)
         self.assertEqual(out["interrupted"], [iid])
         return iid
 
     def test_interrupted_below_attempt_cap_requeues(self):
         iid = self._interrupted("flaky once")  # attempts == 1
-        out = gov.do_requeue_interrupted(self.store, now=T0 + 12 * 60)
+        out = gov.do_requeue_interrupted(self.store, now=T0 + 73 * 60)
         self.assertEqual(out["requeued"], [iid])
         self.assertEqual(out["failed"], [])
         item = self.items()[iid]
@@ -736,12 +772,15 @@ class TestRequeueInterrupted(GovernorCase):
 
     def test_interrupted_at_attempt_cap_fails(self):
         iid = self._interrupted("flaky twice")          # attempts 1
-        gov.do_requeue_interrupted(self.store, now=T0 + 12 * 60)
-        self.admit(now=T0 + 13 * 60)                    # attempts 2
-        gov.do_started(self.store, iid, "w-again", now=T0 + 13 * 60)
-        out = self.admit(now=T0 + 24 * 60)
+        gov.do_requeue_interrupted(self.store, now=T0 + 73 * 60)
+        self.admit(now=T0 + 74 * 60)                    # attempts 2
+        gov.do_started(self.store, iid, "w-again", now=T0 + 74 * 60)
+        self.admit(snapshot=complete_snapshot(T0 + 135 * 60),
+                   now=T0 + 135 * 60)                   # grace stamp
+        out = self.admit(snapshot=complete_snapshot(T0 + 146 * 60),
+                         now=T0 + 146 * 60)
         self.assertEqual(out["interrupted"], [iid])
-        out = gov.do_requeue_interrupted(self.store, now=T0 + 25 * 60)
+        out = gov.do_requeue_interrupted(self.store, now=T0 + 147 * 60)
         self.assertEqual(out["requeued"], [])
         self.assertEqual(out["failed"], [iid])
         item = self.items()[iid]
@@ -778,19 +817,29 @@ class TestJanitorFlow(GovernorCase):
         self.assertIn(build, out["admitted"])
         gov.do_started(self.store, young, "w-young", now=t1 - 300)
         gov.do_started(self.store, build, "w-build", now=t1 - 300)
-        # The phantom is already interrupted by the empty-snapshot pass
-        # above (any pass reconciles it); the janitor's contribution is
-        # the snapshot that protects the live workers plus the requeue.
-        self.assertEqual(self.items()[phantom]["state"], "interrupted")
+        # The empty (incomplete) snapshot pass above must NOT have
+        # interrupted the phantom: omission without a completeness
+        # attestation proves nothing (Dec 16, 2026).
+        self.assertEqual(self.items()[phantom]["state"], "running")
         snap = gov.build_janitor_snapshot(self.store, now=t1,
                                           compiler_alive=True)
         protected = {a["agent_id"] for a in snap["agents"]}
         self.assertEqual(protected, {"w-young", "w-build"})
+        self.assertTrue(snap["complete"])
         out = gov.do_admit(self.store, snap, now=t1, load1=1.0)
+        # First janitor omission of the phantom: grace, not a reap.
         self.assertEqual(out["interrupted"], [])
         self.assertEqual(self.items()[young]["state"], "running")
         self.assertEqual(self.items()[build]["state"], "running")
-        out = gov.do_requeue_interrupted(self.store, now=t1)
+        # Sustained absence past running_absent_minutes: now it reaps.
+        t2 = t1 + 11 * 60
+        snap = gov.build_janitor_snapshot(self.store, now=t2,
+                                          compiler_alive=True)
+        out = gov.do_admit(self.store, snap, now=t2, load1=1.0)
+        self.assertEqual(out["interrupted"], [phantom])
+        self.assertEqual(self.items()[young]["state"], "running")
+        self.assertEqual(self.items()[build]["state"], "running")
+        out = gov.do_requeue_interrupted(self.store, now=t2)
         self.assertEqual(out["requeued"], [phantom])
         self.assertEqual(self.items()[phantom]["state"], "queued")
 
@@ -919,7 +968,7 @@ class TestCheckpointLine(GovernorCase):
                                    now=self.NOW)
 
     def test_refused_for_unlinked_item(self):
-        iid = self.enqueue("no tracker link", now=T0)["id"]
+        iid = self.enqueue("no link at all", now=T0)["id"]
         with self.assertRaises(gov.GovernorError) as ctx:
             gov.do_checkpoint_line(self.store, iid, "x", now=self.NOW)
         self.assertIn("tracker_ref", str(ctx.exception))
@@ -1870,6 +1919,156 @@ class TestCircuitBreakerCli(unittest.TestCase):
             self.assertTrue(item["brief_placeholder"])
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+class TestAbsentWorkerReconcile(GovernorCase):
+    """Dec 16, 2026 incident: a running capture-fix worker was
+    interrupted twice (~10 and ~13 minutes after starting) for being
+    absent from a snapshot while actually running; five workers hit
+    the same shape that day, including a direct-build worker killed
+    2 minutes after a fresh remote heartbeat. Absence now reaps only
+    from a complete, fresh snapshot, past the 60-minute blanket, with
+    no fresh heartbeat, sustained past running_absent_minutes."""
+
+    def _running(self, title="capture fix", started_at=T0, worker="w-cap"):
+        iid = self.enqueue(title, now=started_at)["id"]
+        self.admit(now=started_at)
+        gov.do_started(self.store, iid, worker, now=started_at)
+        return iid
+
+    def test_incident_replay_incomplete_snapshot_never_reaps(self):
+        iid = self._running()
+        for offset in (608, 773, 3600, 3 * 3600):  # 10m08, 12m53, ...
+            out = self.admit(now=T0 + offset)  # EMPTY = incomplete
+            self.assertEqual(out["interrupted"], [])
+            self.assertFalse(out["snapshot_complete"])
+            self.assertIn({"id": iid, "reason": "snapshot_incomplete"},
+                          out["absent_held"])
+            self.assertEqual(self.items()[iid]["state"], "running")
+            self.assertEqual(
+                self.items()[iid].get("worker_failure_strikes", 0), 0)
+            self.assertIsNone(self.items()[iid].get("absent_since"))
+
+    def test_complete_snapshot_young_worker_held(self):
+        iid = self._running()
+        out = self.admit(snapshot=complete_snapshot(T0 + 11 * 60),
+                         now=T0 + 11 * 60)
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(out["absent_held"],
+                         [{"id": iid, "reason": "young_worker"}])
+        self.assertEqual(self.items()[iid]["state"], "running")
+
+    def test_sustained_absence_reaps_after_grace(self):
+        iid = self._running()
+        t1 = T0 + 61 * 60
+        out = self.admit(snapshot=complete_snapshot(t1), now=t1)
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(self.items()[iid]["absent_since"], t1)
+        out = self.admit(snapshot=complete_snapshot(t1 + 9 * 60),
+                         now=t1 + 9 * 60)
+        self.assertEqual(out["interrupted"], [])  # grace not elapsed
+        out = self.admit(snapshot=complete_snapshot(t1 + 11 * 60),
+                         now=t1 + 11 * 60)
+        self.assertEqual(out["interrupted"], [iid])
+        self.assertIn("absent from complete snapshots",
+                      self.items()[iid]["last_error"])
+
+    def test_running_sighting_clears_absence_stamp(self):
+        iid = self._running()
+        t1 = T0 + 61 * 60
+        self.admit(snapshot=complete_snapshot(t1), now=t1)
+        self.assertEqual(self.items()[iid]["absent_since"], t1)
+        out = self.admit(
+            snapshot=complete_snapshot(t1 + 300, ("w-cap", "running")),
+            now=t1 + 300)
+        self.assertEqual(out["interrupted"], [])
+        self.assertIsNone(self.items()[iid]["absent_since"])
+        # A later absence starts a fresh grace, not the old stamp.
+        out = self.admit(snapshot=complete_snapshot(t1 + 11 * 60),
+                         now=t1 + 11 * 60)
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(self.items()[iid]["absent_since"], t1 + 11 * 60)
+
+    def test_fresh_worker_heartbeat_protects_and_clears(self):
+        iid = self._running()
+        t1 = T0 + 61 * 60
+        self.admit(snapshot=complete_snapshot(t1), now=t1)
+        gov.do_worker_heartbeat(self.store, iid, state="building",
+                                now=t1 + 60)
+        self.assertIsNone(self.items()[iid]["absent_since"])
+        snap = gov.build_janitor_snapshot(self.store, now=t1 + 120)
+        self.assertIn("w-cap", {a["agent_id"] for a in snap["agents"]})
+        out = self.admit(snapshot=complete_snapshot(t1 + 20 * 60),
+                         now=t1 + 20 * 60)
+        # Heartbeat stale by then, but absence grace restarts here.
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(self.items()[iid]["state"], "running")
+
+    def test_fresh_remote_heartbeat_protects_direct_worker(self):
+        iid = self._running(title="direct ota", worker="direct:chat")
+        self.items()[iid]["direct_build"] = True
+        self.items()[iid]["placement"] = "remote"
+        gov.do_remote_heartbeat(self.store, iid, state="ota running",
+                                now=T0 + 10 * 60)
+        for offset in (12 * 60, 61 * 60, 3 * 3600):
+            out = self.admit(
+                snapshot=complete_snapshot(T0 + offset),
+                now=T0 + offset)
+            self.assertEqual(out["interrupted"], [])
+            self.assertEqual(self.items()[iid]["state"], "running")
+        snap = gov.build_janitor_snapshot(self.store, now=T0 + 3 * 3600)
+        self.assertIn("direct:chat",
+                      {a["agent_id"] for a in snap["agents"]})
+
+    def test_stale_complete_snapshot_cannot_reap(self):
+        iid = self._running()
+        t1 = T0 + 3 * 3600
+        snap = complete_snapshot(t1 - 3600)  # taken an hour ago
+        out = self.admit(snapshot=snap, now=t1)
+        self.assertEqual(out["interrupted"], [])
+        self.assertIn({"id": iid, "reason": "snapshot_stale"},
+                      out["absent_held"])
+
+    def test_unknown_status_is_absence_not_failure(self):
+        iid = self._running()
+        out = self.admit(
+            snapshot=complete_snapshot(T0 + 11 * 60,
+                                       ("w-cap", "unknown")),
+            now=T0 + 11 * 60)
+        self.assertEqual(out["interrupted"], [])
+        self.assertEqual(self.items()[iid]["state"], "running")
+
+    def test_explicit_failure_closes_young_worker(self):
+        iid = self._running()
+        gov.do_worker_heartbeat(self.store, iid, now=T0 + 120)
+        out = self.admit(
+            snapshot=complete_snapshot(T0 + 180, ("w-cap", "failed")),
+            now=T0 + 180)
+        self.assertEqual(out["interrupted"], [iid])
+        self.assertEqual(self.items()[iid]["state"], "interrupted")
+
+    def test_direct_build_pass_does_not_reap_running_worker(self):
+        iid = self._running()
+        out = gov.do_direct_build(self.store, "chat direct command",
+                                  owner_chat_id="test-chat",
+                                  now=T0 + 3 * 3600, load1=1.0)
+        self.assertTrue(out["admitted"])
+        self.assertEqual(self.items()[iid]["state"], "running")
+
+    def test_absent_stamp_survives_rebuild(self):
+        iid = self._running()
+        t1 = T0 + 61 * 60
+        self.admit(snapshot=complete_snapshot(t1), now=t1)
+        before = json.loads(json.dumps(self.items()))
+        self.store.rebuild()
+        self.assertEqual(self.items(), before)
+        self.assertEqual(self.items()[iid]["absent_since"], t1)
+
+    def test_worker_heartbeat_refuses_terminal_item(self):
+        iid = self._running()
+        gov.do_close(self.store, iid, "done", now=T0 + 60)
+        with self.assertRaises(gov.GovernorError):
+            gov.do_worker_heartbeat(self.store, iid, now=T0 + 120)
 
 
 if __name__ == "__main__":

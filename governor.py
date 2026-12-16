@@ -12,7 +12,33 @@ Stdlib only. The queue is files under this directory:
 The script cannot see live workers by itself: the calling agent obtains a
 snapshot from subagent.list and passes it to `admit` as JSON:
   {"agents": [{"agent_id": "...", "status": "running|done|failed|..."}],
-   "cron_active": ["email_triage", "camera_sweep"]}
+   "cron_active": ["email_triage", "camera_sweep"],
+   "complete": true, "generated_at": <epoch seconds>}
+
+Snapshot completeness (Dec 16, 2026 — the absent-worker incident): a
+running worker was interrupted twice, ~10 minutes after starting, for
+being "absent from snapshot" while it was in fact running; the same
+shape hit five workers that day. Root cause: reconcile measured absence
+from `started_at` (not from first observed absence), treated any
+snapshot omission as proof the worker was gone, and ignored heartbeat
+evidence already on the item. A snapshot is therefore only evidence of
+absence when the caller attests `"complete": true` — the agents list
+enumerates EVERY live worker that could own a running item (a global,
+unfiltered, untruncated worker listing; a per-chat or partial listing
+is NOT complete). Without that attestation (the default), omission
+proves nothing and no worker is interrupted for absence. Even with it,
+absence must be sustained: the first complete snapshot that omits a
+worker only records `absent_since`; interruption requires the worker
+still absent in a complete snapshot at least
+`reservations.running_absent_minutes` later, the worker older than the
+60-minute blanket (JANITOR_PROTECT_MINUTES, now enforced in reconcile
+itself, not only in janitor snapshot construction), and no fresh
+heartbeat (tracker checkpoint, `worker-heartbeat`, or
+`remote-heartbeat`). Direct-build workers (`direct:*`) never appear in
+a worker listing and are never reaped for absence. Held items are
+reported in the admit result as `absent_held` with the reason, so a
+held reap is visible instead of silent. Explicit `done`/`failed`
+statuses are positive sightings and still close an item at any age.
 
 Exception: the governor-janitor cron (self-contained mode, Oct 21, 2026)
 cannot use subagent.list — cron-lineage sessions verifiably see zero
@@ -619,6 +645,64 @@ JANITOR_MAX_ATTEMPTS = 2  # DESIGN S10: auto-requeue below this, then fail
 CHECKPOINT_MARKER = "GOVERNOR-CHECKPOINT"
 CHECKPOINT_FRESH_MINUTES = 10.0
 CHECKPOINT_SKEW_SECONDS = 60.0  # tolerated future skew on checkpoint ts
+# Absent-worker reaping (Dec 16, 2026): a complete snapshot older than
+# this is stale evidence — it describes a worker set that may no longer
+# exist — so it cannot reap anyone. Snapshots without generated_at are
+# trusted on the caller's completeness attestation alone.
+SNAPSHOT_STALE_SECONDS = 600.0
+
+
+def _heartbeat_fresh(item, checkpoints, now, limits=None):
+    """Any fresh liveness heartbeat on the item: a bound tracker
+    checkpoint, a generic worker-heartbeat, or a remote-heartbeat.
+    Heartbeats are positive evidence the worker is alive NOW; they
+    outrank snapshot omission at any item age."""
+    if _checkpoint_fresh(item, checkpoints, now):
+        return True
+    for field, window_min in (
+            ("last_heartbeat_at", CHECKPOINT_FRESH_MINUTES),
+            ("remote_checkpoint_at",
+             float(lim(limits or {}, "remote_build", "stale_minutes",
+                       15))),
+            ("remote_lease_at",
+             float(lim(limits or {}, "remote_build", "stale_minutes",
+                       15)))):
+        ts = item.get(field)
+        if ts is None:
+            continue
+        try:
+            age = now - float(ts)
+        except (TypeError, ValueError):
+            continue
+        if -CHECKPOINT_SKEW_SECONDS <= age < window_min * 60:
+            return True
+    return False
+
+
+def _is_direct_worker(item):
+    """Direct-build items are worked by the chat agent itself; their
+    worker id (direct:*) never appears in any worker listing, so
+    absence from a snapshot is expected, not evidence."""
+    wid = item.get("worker_agent_id") or ""
+    return bool(item.get("direct_build")) or str(wid).startswith("direct:")
+
+
+def _snapshot_complete(snapshot, now):
+    """(complete, reason) — may this snapshot's omissions be treated
+    as evidence a worker is gone? Only on an explicit completeness
+    attestation, and not when the snapshot is provably stale."""
+    snap = snapshot or {}
+    if snap.get("complete") is not True:
+        return False, "snapshot_incomplete"
+    gen = snap.get("generated_at")
+    if gen is not None:
+        try:
+            age = now - float(gen)
+        except (TypeError, ValueError):
+            return False, "snapshot_stale"
+        if age > SNAPSHOT_STALE_SECONDS or age < -CHECKPOINT_SKEW_SECONDS:
+            return False, "snapshot_stale"
+    return True, None
 
 
 def _norm_tracker_ref(ref):
@@ -780,12 +864,20 @@ def build_janitor_snapshot(store, now=None, compiler_alive=False,
         than CHECKPOINT_FRESH_MINUTES (checkpoints: the map produced
         by extract_checkpoints; see _checkpoint_fresh for the binding
         rules). Only running items are ever listed, so a checkpoint
-        can never protect a terminal item or block a close-out.
-    Otherwise the worker is omitted, and the ordinary reconcile rules
-    (running-absent TTL) decide. cron_active is always empty: cron
-    reservations are declared by chat passes that can see the crons;
-    janitor admissions are bounded by state-derived usage, the load
-    circuit-breaker, and the per-tick spawn cap in the janitor's body."""
+        can never protect a terminal item or block a close-out;
+      - it carries a fresh worker/remote heartbeat on the item itself
+        (see _heartbeat_fresh), or it is a direct-build item, whose
+        worker never appears in any listing.
+    Otherwise the worker is omitted. The snapshot attests
+    `"complete": true` in the reconcile sense: every running item was
+    evaluated against the protections above, so an omission is a
+    considered "no liveness evidence found", never an unexamined gap.
+    Reconcile still requires sustained absence past
+    running_absent_minutes before interrupting (see _reconcile).
+    cron_active is always empty: cron reservations are declared by
+    chat passes that can see the crons; janitor admissions are bounded
+    by state-derived usage, the load circuit-breaker, and the per-tick
+    spawn cap in the janitor's body."""
     now = time.time() if now is None else now
     live = set(live_agent_ids or ())
     agents = []
@@ -798,9 +890,11 @@ def build_janitor_snapshot(store, now=None, compiler_alive=False,
         young = (now - (it.get("started_at") or 0)) \
             < JANITOR_PROTECT_MINUTES * 60
         if young or (it["resource"] == "build" and compiler_alive) \
-                or wid in live or _checkpoint_fresh(it, checkpoints, now):
+                or wid in live or _is_direct_worker(it) \
+                or _heartbeat_fresh(it, checkpoints, now, store.limits):
             agents.append({"agent_id": wid, "status": "running"})
-    return {"agents": agents, "cron_active": []}
+    return {"agents": agents, "cron_active": [], "complete": True,
+            "source": "janitor", "generated_at": now}
 
 
 # ---------- circuit breaker + executability sanity check ----------
@@ -900,6 +994,7 @@ def do_requeue_interrupted(store, now=None, max_attempts=JANITOR_MAX_ATTEMPTS):
                 continue
             it["worker_agent_id"] = None
             it["started_at"] = None
+            it["absent_since"] = None
             strikes = max(int(it.get("no_progress_strikes", 0)),
                           int(it.get("worker_failure_strikes", 0)))
             if strikes >= breaker_threshold(store):
@@ -1406,6 +1501,8 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
             "remote_lease_kind": None, "remote_lease_at": None, "remote_worktree": None,
             "remote_artifact_dir": None, "remote_log_path": None,
             "remote_checkpoint_at": None, "remote_checkpoint_state": None,
+            "last_heartbeat_at": None, "last_heartbeat_state": None,
+            "absent_since": None,
             "fanout": int(fanout) if _bundle == "self" else 1,
             "bundle": None if _bundle in (None, "self") else _bundle,
             "bundle_parent": _bundle == "self",
@@ -1491,26 +1588,41 @@ def _bundle_parent_terminal_cleanup(store, now, events_out):
 
 def _reconcile(store, snapshot, now):
     """Compare state against the caller-supplied worker snapshot.
-    Returns (interrupted_ids, requeued_ids, breaker_tripped_ids).
+    Returns (interrupted_ids, requeued_ids, breaker_tripped_ids,
+    absent_held) where absent_held is [{id, reason, ...}] for running
+    items a snapshot omitted but reconcile refused to interrupt.
 
-    Circuit breaker (Oct 24, 2026): transitions that represent no
-    progress — a running worker reporting failure/absence, or an
-    admitted reservation that goes stale without the item ever
-    starting — record a no-progress strike; at the configured
-    threshold the item is failed by the breaker instead of cycling
-    again. A running item protected by a fresh checkpoint (the
-    snapshot may carry a `checkpoints` map, the shape produced by
-    extract_checkpoints) is skipped outright: checkpoint protection
-    means the janitor-derived snapshot already lists its worker as
-    running, and this guard keeps a bare snapshot from striking it."""
-    interrupted, requeued, tripped = [], [], []
+    Absent-worker rules (Dec 16, 2026 incident — a running worker
+    interrupted twice at ~10 minutes old for snapshot absence): an
+    omission interrupts a running item ONLY when every gate passes —
+    the snapshot attests completeness and is not stale
+    (_snapshot_complete), the worker is not a direct-build worker, the
+    item is older than JANITOR_PROTECT_MINUTES, no heartbeat on the
+    item is fresh, and the absence is sustained: a first complete
+    omission only stamps `absent_since` (event `absent_observed`), and
+    interruption requires a later complete omission at least
+    running_absent_minutes after that stamp. Seeing the worker running
+    or a fresh heartbeat clears the stamp (event `absent_cleared`).
+    `unknown` status is treated as absence, not as a failure report.
+    Explicit done/failed/interrupted statuses are positive sightings
+    and close the item at any age, heartbeat or not.
+
+    Circuit breaker (Oct 24, 2026): a worker reporting failure, a
+    confirmed sustained absence, or an admitted reservation that goes
+    stale without starting records a no-progress strike; at the
+    configured threshold the item is failed by the breaker instead of
+    cycling again."""
+    interrupted, requeued, tripped, held = [], [], [], []
     items = store.state["items"]
     agents = {}
     for a in (snapshot or {}).get("agents", []) or []:
+        if not isinstance(a, dict):
+            continue
         aid = a.get("agent_id") or a.get("id")
         if aid:
             agents[aid] = (a.get("status") or "").lower()
     checkpoints = (snapshot or {}).get("checkpoints")
+    complete, incomplete_reason = _snapshot_complete(snapshot, now)
     stale_min = float(lim(store.limits, "reservations",
                           "admitted_stale_minutes", 5))
     absent_min = float(lim(store.limits, "reservations",
@@ -1518,33 +1630,73 @@ def _reconcile(store, snapshot, now):
     for it in items.values():
         wid = it.get("worker_agent_id")
         if it["state"] == "running":
-            if _checkpoint_fresh(it, checkpoints, now):
-                continue  # checkpoint-protected: liveness evidence
             status = agents.get(wid) if wid else None
             if status in ("done", "completed"):
                 _release_remote_slot(it)
                 it["state"] = "done"
                 it["finished_at"] = now
+                it["absent_since"] = None
                 _emit(store, "done", it, now, {"via": "reconcile"})
-            elif status in ("failed", "interrupted", "unknown"):
+                continue
+            if status in ("failed", "interrupted"):
                 _release_remote_slot(it)
                 it["state"] = "interrupted"
                 it["finished_at"] = now
+                it["absent_since"] = None
                 it["last_error"] = "worker reported %s" % status
                 _emit(store, "interrupt", it, now, {"via": "reconcile"})
                 if not _note_no_progress(store, it, now, tripped,
                                          "worker_failure"):
                     interrupted.append(it["id"])
-            elif wid not in agents and it.get("started_at") is not None \
-                    and (now - it["started_at"]) > absent_min * 60:
-                _release_remote_slot(it)
-                it["state"] = "interrupted"
-                it["finished_at"] = now
-                it["last_error"] = "worker absent from snapshot"
-                _emit(store, "interrupt", it, now, {"via": "reconcile_absent"})
-                if not _note_no_progress(store, it, now, tripped,
-                                         "worker_failure"):
-                    interrupted.append(it["id"])
+                continue
+            if status == "running" or _heartbeat_fresh(
+                    it, checkpoints, now, store.limits):
+                # Positive liveness: any absence stamp is void.
+                if it.get("absent_since") is not None:
+                    it["absent_since"] = None
+                    _emit(store, "absent_cleared", it, now,
+                          {"via": "reconcile"})
+                continue
+            # Absent (or status unknown) with no fresh heartbeat.
+            # Every gate below holds the reap and says why.
+            if _is_direct_worker(it):
+                held.append({"id": it["id"], "reason": "direct_worker"})
+                continue
+            if not complete:
+                held.append({"id": it["id"], "reason": incomplete_reason})
+                continue
+            started_at = it.get("started_at")
+            if started_at is None or \
+                    (now - started_at) < JANITOR_PROTECT_MINUTES * 60:
+                held.append({"id": it["id"], "reason": "young_worker"})
+                continue
+            absent_since = it.get("absent_since")
+            if absent_since is None or absent_since > now:
+                it["absent_since"] = now
+                _emit(store, "absent_observed", it, now,
+                      {"via": "reconcile_absent"})
+                held.append({"id": it["id"], "reason": "absent_grace",
+                             "absent_since": now,
+                             "eligible_at": now + absent_min * 60})
+                continue
+            if (now - absent_since) < absent_min * 60:
+                held.append({"id": it["id"], "reason": "absent_grace",
+                             "absent_since": absent_since,
+                             "eligible_at": absent_since
+                             + absent_min * 60})
+                continue
+            _release_remote_slot(it)
+            it["state"] = "interrupted"
+            it["finished_at"] = now
+            it["absent_since"] = None
+            it["last_error"] = ("worker absent from complete snapshots "
+                                "since %s" % now_iso(absent_since))
+            _emit(store, "interrupt", it, now,
+                  {"via": "reconcile_absent",
+                   "absent_since": absent_since})
+            if not _note_no_progress(store, it, now, tripped,
+                                     "worker_failure"):
+                interrupted.append(it["id"])
         elif it["state"] == "admitted":
             live = wid is not None and agents.get(wid) == "running"
             if not live and it.get("admitted_at") is not None \
@@ -1556,10 +1708,10 @@ def _reconcile(store, snapshot, now):
                 it["state"] = "queued"
                 it["admitted_at"] = None
                 it["worker_agent_id"] = None
+                it["absent_since"] = None
                 _emit(store, "requeue", it, now, {"via": "stale_reservation"})
                 requeued.append(it["id"])
-    return interrupted, requeued, tripped
-
+    return interrupted, requeued, tripped, held
 
 def do_admit(store, snapshot, now=None, load1=None,
              block_resources=frozenset()):
@@ -1589,7 +1741,8 @@ def do_admit(store, snapshot, now=None, load1=None,
     load1 = read_loadavg() if load1 is None else load1
     store.acquire_lock()
     try:
-        interrupted, requeued, tripped = _reconcile(store, snapshot, now)
+        interrupted, requeued, tripped, absent_held = _reconcile(
+            store, snapshot, now)
         _bundle_autocomplete(store, now, [])
         _bundle_parent_terminal_cleanup(store, now, [])
         threshold = float(lim(store.limits, "circuit_breaker",
@@ -1756,7 +1909,8 @@ def do_admit(store, snapshot, now=None, load1=None,
         store.save_state()
         duration = time.monotonic() - started
         result = {"admitted": admitted, "urgent_admitted": urgent_admitted,
-                  "interrupted": interrupted,
+                  "interrupted": interrupted, "absent_held": absent_held,
+                  "snapshot_complete": _snapshot_complete(snapshot, now)[0],
                   "requeued": requeued, "circuit_breaker": breaker,
                   "sanity_failed": sanity_failed,
                   "circuit_breaker_tripped": tripped,
@@ -1783,6 +1937,8 @@ def do_started(store, item_id, worker_agent_id, now=None, tracker_ref=None):
         it["state"] = "running"
         it["worker_agent_id"] = worker_agent_id
         it["started_at"] = now
+        it["absent_since"] = None
+        it["last_heartbeat_at"] = now
         # A worker starting cures admission-side non-progress
         # (Oct 24, 2026): reset the no-progress strikes and clear any
         # recorded sanity failure. Worker-failure strikes are NOT
@@ -1879,6 +2035,38 @@ def do_set_placement_policy(store, policy, now=None):
         store.release_lock()
 
 
+def do_worker_heartbeat(store, item_id, state=None, now=None):
+    """Generic liveness heartbeat for ANY running/admitted item
+    (Dec 16, 2026): tracker checkpoints need a tracker_ref and
+    remote-heartbeat needs remote placement, which left ordinary
+    local/light workers with no way to prove liveness past the
+    60-minute blanket. A heartbeat younger than
+    CHECKPOINT_FRESH_MINUTES protects the item in the janitor
+    snapshot and in reconcile exactly like a tracker checkpoint, and
+    clears any absence stamp. Workers should beat every ~5 minutes
+    during long quiet phases."""
+    now = time.time() if now is None else now
+    store.acquire_lock()
+    try:
+        it = store.state["items"].get(item_id)
+        if it is None:
+            raise GovernorError("unknown item %s" % item_id)
+        if it["state"] in TERMINAL:
+            raise GovernorError(
+                "item %s is %s; heartbeats are only for live items"
+                % (item_id, it["state"]))
+        it["last_heartbeat_at"] = now
+        it["last_heartbeat_state"] = state
+        it["absent_since"] = None
+        _emit(store, "worker_heartbeat", it, now, {"state": state})
+        store.state["updated_at"] = now_iso(now)
+        store.save_state()
+        return {"id": item_id, "heartbeat_at": now_iso(now),
+                "state": state}
+    finally:
+        store.release_lock()
+
+
 def do_remote_heartbeat(store, item_id, state=None, now=None):
     now = time.time() if now is None else now
     store.acquire_lock()
@@ -1890,6 +2078,9 @@ def do_remote_heartbeat(store, item_id, state=None, now=None):
             raise GovernorError("item %s is not remote-placed or leased" % item_id)
         it["remote_checkpoint_at"] = now
         it["remote_checkpoint_state"] = state
+        it["last_heartbeat_at"] = now
+        it["last_heartbeat_state"] = state
+        it["absent_since"] = None
         _emit(store, "remote_heartbeat", it, now, {"state": state})
         store.state["updated_at"] = now_iso(now)
         store.save_state()
@@ -2069,6 +2260,8 @@ def status_text(store, now=None, load1=None):
         tag = " URGENT:%s" % it["urgent"] if is_urgent(it) else ""
         place = (" remote slot %s" % it.get("remote_slot")) if it.get("placement") == "remote" else ((" remote-lease:%s slot %s" % (it.get("remote_lease_kind"), it.get("remote_lease_slot"))) if has_remote_lease(it) else (" local" if it["resource"] == "build" else ""))
         direct = " direct:%s" % it.get("direct_kind") if it.get("direct_build") else ""
+        if it.get("absent_since"):
+            direct += " absent-since:%s" % now_iso(it["absent_since"])
         lines.append("  - [%s %s %s%s%s%s] %s — %s — %d min — %s"
                      % (it["state"], it["class"], it["resource"], place, direct, tag,
                         it["title"],
@@ -2177,8 +2370,13 @@ def main(argv=None):
                         "are parked by the circuit breaker)")
 
     p = sub.add_parser("admit")
-    p.add_argument("--snapshot", help="JSON snapshot file from subagent.list "
-                                     "('-' for stdin); omit for an empty snapshot")
+    p.add_argument("--snapshot", help="JSON snapshot file from the worker "
+                                     "listing ('-' for stdin); omit for an "
+                                     "empty snapshot. Set complete:true + "
+                                     "generated_at ONLY for a global, "
+                                     "unfiltered listing — an incomplete "
+                                     "snapshot never interrupts a running "
+                                     "worker for absence")
     p.add_argument("--block-remote-build", action="store_true",
                    help="treat remote build capacity as unavailable this pass")
     p.add_argument("--block-build", action="store_true",
@@ -2289,6 +2487,9 @@ def main(argv=None):
     p = sub.add_parser("set-placement-policy")
     p.add_argument("--policy", required=True, choices=list(PLACEMENT_POLICIES))
     p = sub.add_parser("remote-heartbeat")
+    p.add_argument("--id", required=True)
+    p.add_argument("--state")
+    p = sub.add_parser("worker-heartbeat")
     p.add_argument("--id", required=True)
     p.add_argument("--state")
     sub.add_parser("rebuild")
@@ -2422,6 +2623,8 @@ def main(argv=None):
             print(json.dumps(do_set_placement_policy(store, args.policy)))
         elif args.cmd == "remote-heartbeat":
             print(json.dumps(do_remote_heartbeat(store, args.id, args.state)))
+        elif args.cmd == "worker-heartbeat":
+            print(json.dumps(do_worker_heartbeat(store, args.id, args.state)))
         elif args.cmd == "rebuild":
             store.acquire_lock()
             try:

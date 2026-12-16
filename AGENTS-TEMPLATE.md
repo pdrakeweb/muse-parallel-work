@@ -106,8 +106,15 @@ every chat:
   name; `--fanout N` for a coordinator bundle; `--depends-on <id>` for
   ordering). Then run one admission pass: take the current worker snapshot
   from the sub-agent listing, save it as JSON
-  (`{"agents":[{"agent_id":..., "status":...}], "cron_active":[...]}`),
-  and run `governor.py admit --snapshot <file>`. Spawn only the items the
+  (`{"agents":[{"agent_id":..., "status":...}], "cron_active":[...],
+  "complete":true, "generated_at":<epoch seconds>}` — set
+  `complete: true` ONLY for a global, unfiltered listing; a partial
+  or per-chat listing omits it and then can never interrupt a running
+  worker for absence), and run `governor.py admit --snapshot <file>`.
+  Workers in long quiet phases heartbeat every ~5 minutes
+  (`governor.py worker-heartbeat --id <item> --state "..."`, or a
+  tracker checkpoint / remote-heartbeat where those apply) so absence
+  reconciliation can tell them from dead workers. Spawn only the items the
   pass admits; after each spawn record
   `governor.py started --id <id> --worker <agent_id>`; when the handoff
   lands, close the item with `governor.py done --id <id>` or

@@ -1,7 +1,21 @@
+# Changelog
+
+## 0.3.3
+
+- Absent-worker reconciliation fix: snapshot omission no longer
+  interrupts a running worker on its own. Reaping requires a
+  completeness attestation (`complete: true` + fresh `generated_at`;
+  janitor snapshots attest after evaluating every protection), the
+  60-minute blanket enforced in reconcile itself, no fresh heartbeat
+  (tracker checkpoint, new generic `worker-heartbeat`, or
+  `remote-heartbeat`), and absence sustained past
+  `running_absent_minutes` from first observation (`absent_since`).
+  Direct-build workers are never reaped for absence; `unknown`
+  status is absence, not failure; held reaps surface as
+  `absent_held` with reasons. 12 new tests; suite green.
+
 ## 0.3.2
 - Work distribution: 25 light/total agent sessions, load guard; transient remote lease for actual build execution only; migration and labels.
-
-# Changelog
 
 ## 0.3.1
 

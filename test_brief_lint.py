@@ -56,7 +56,7 @@ class TestBriefLint(unittest.TestCase):
             self.assertFalse(bl.fix_file(p))  # second run changes nothing
 
     def test_fix_block_carries_port_pool_rule(self):
-        self.assertIn(bl.PORT_POOL, bl.FIX_BLOCK)
+        self.assertIn("45211-45220", bl.FIX_BLOCK)
         self.assertIn("never", bl.PORT_LINE.lower())
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "brief.md"
