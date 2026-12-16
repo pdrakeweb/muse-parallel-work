@@ -154,6 +154,18 @@ How to interpret the results:
       if an existing HOLD is under 3 hours old, notes and replaces a
       stale one, and removes only the HOLD it wrote.
 
+## 6b. Pre-approved local port pool
+
+- [ ] Pick a small unassigned high-port range (example `45211-45220`),
+      sized to peak concurrency plus headroom.
+- [ ] Spawn one listener per port; user approves each with
+      "Always allow"; verify every port responds; tear listeners down.
+- [ ] Record the range in the agent operating rules and set
+      `PORT_POOL` in `brief_lint.py` so dispatched briefs carry it.
+- [ ] Confirm the standing policy is written down: preferred port,
+      fallback only inside the pool, never random/framework-default
+      ports, file-based rendering when the pool is exhausted.
+
 ## 7. Rollback
 
 - [ ] Disable `governor-janitor`: the queue stops advancing on its own;

@@ -4,7 +4,7 @@ A skill for managing **parallel agent work on a shared machine**: how an
 agent system fans work out to sub-agents without saturating the host it is
 also trying to talk to its user on.
 
-It has five layers, in adoption order:
+It has six layers, in adoption order:
 
 1. **Principles** — the chat agent dispatches heavy work to sub-agents and
    stays conversational; fan-out is the default, exercised inside an
@@ -26,7 +26,12 @@ It has five layers, in adoption order:
    ILL-DEFINED (ill-defined items go to a council; a refined brief at
    ≥ MEDIUM confidence is enqueued), and enqueues under stable
    idempotency keys. Fill only — the refill never admits or spawns.
-5. **The janitor and control crons** — a self-contained janitor cron
+5. **The pre-approved local port pool** — approval cards grant
+   "Always allow" per host+port, so a small localhost range (example
+   `45211-45220`) is approved once and every local server, preview, and
+   test harness stays inside it; the rule is injected into dispatched
+   briefs rather than left in memory.
+6. **The janitor and control crons** — a self-contained janitor cron
    (every 10 minutes) that owns its workers end-to-end and reconciles
    from the queue log plus /proc evidence — never the worker listing,
    which cron-lineage sessions verifiably cannot see — under
@@ -133,4 +138,3 @@ this README.
 | `DESIGN.md` | The design and decision record, including the council-modifications addendum. |
 | `REPLAY.md` | The load-replay validation procedure. |
 | `examples/example-brief.md` | What a self-contained queue-item brief looks like. |
-| `governor-space/` | The Governor Queue space definition: the governor's control surface — live queue board with enqueue, admission, cancel/requeue, HOLD, and close; see `governor-space/README.md` and `governor-space/ACTIONS.md`. |

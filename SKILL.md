@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.2.4"
+version: "0.2.5"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -46,6 +46,12 @@ description: >
   Version 0.2.4 adds `brief_lint.py`: enqueue rejects an in-scope
   brief missing the user's standing artifact instruction, before any queue
   write; `--fix` appends the verbatim line.
+  Version 0.2.5 adds the pre-approved local port pool: approval cards
+  grant "Always allow" per host+port with no all-ports grant, so a small
+  localhost range is approved once and every local server, preview, and
+  test harness stays inside it. The pool rule rides in the brief-lint fix
+  block, the AGENTS.md template, and the install checklist, because a
+  rule that lives only in memory does not reach dispatched workers.
   Includes the AGENTS.md template that teaches agents the rules, plus a
   templates pack (janitor cron body, refill cron body, install
   checklist).
@@ -272,7 +278,7 @@ binary-update job that swaps toolchain binaries overnight.)
 
 ### Brief lint — the artifact standing rule, enforced
 
-`brief_lint.py` (stdlib-only) checks a brief before enqueue: a brief whose
+`brief_lint.py` (stdlib-only) checks a brief before enqueue. Its `--fix` block also carries the pre-approved local port pool rule (see that section below), so dispatched workers inherit the constraint. The lint check itself: a brief whose
 output becomes an artifact, dashboard, UI, widget, wishlist, page, tracker,
 or infographic must carry the user's standing artifact instruction verbatim.
 `brief_lint.py --fix <brief>` appends it. Classification: `--artifact` /
@@ -385,6 +391,63 @@ janitor build was not permitted to change, so the line printed "janitor
 cron NOT active" after activation. The flag was flipped to `true` in a
 separate permitted change later on Oct 21, 2026, and the gates line now
 correctly reads "janitor cron ACTIVE".
+
+## Pre-approved local port pool
+
+Parallel workers constantly spawn local servers: previews, screenshot
+harnesses, test fixtures, dev servers. On platforms where network
+approval is granted **per host+port** ("Always allow" covers one host
+and one port, with no all-ports grant), every random or
+framework-default port produces a fresh approval prompt for the user.
+With several builds running, the prompts arrive in bursts and the user
+becomes the port allocator. The fix is to treat ports like build
+slots: a small, pre-approved pool, allocated by convention.
+
+### Building the pool
+
+1. **Pick a small range** in unassigned high ports, sized to peak
+   concurrency plus headroom. Ten ports is a good default
+   (example: `45211-45220`).
+2. **Spawn one listener per port**, all at once, and have the user
+   approve each with "Always allow". One short approval session up
+   front replaces an unbounded stream of interruptions later.
+3. **Verify every port responds** after approval, then tear the
+   listeners down. The approvals persist; the servers do not need to.
+4. **Record the pool** where workers will actually see it: the agent
+   operating rules (AGENTS.md or equivalent), the brief template or
+   brief-lint fix block, and this skill's install checklist. Set
+   `PORT_POOL` in `brief_lint.py` to the approved range.
+
+### Standing policy
+
+- **Preferred port first, fallback only inside the pool.** A worker
+  that needs a local server takes a free pool port; concurrent
+  workers take distinct ports.
+- **Never random or framework-default ports.** Framework defaults
+  (3000, 5173, 8000, 8080, and friends) are exactly the ports that
+  re-prompt, and they also collide across concurrent builds.
+- **Pool exhausted means file-based rendering**, not a new approval
+  prompt. If every pool port is busy, render to a file and open the
+  file, or wait for a port to free.
+- **Pool changes are broadcasts.** When the range changes, update the
+  operating rules and the brief injection, and notify running workers;
+  a worker dispatched under the old range will otherwise keep using it.
+
+### Enforcement
+
+Memory alone does not enforce this. In the reference deployment the
+pool was approved and recorded in memory, and builds still prompted
+for new ports days later because dispatched workers never saw the
+rule. Enforcement lives in the dispatch path:
+
+- `brief_lint.py --fix` appends the pool rule to every fixed brief
+  (v0.2.5), so the constraint travels with the work.
+- The AGENTS.md template carries the standing rule for chat dispatch.
+- The governor treats the pool as a shared resource like build slots:
+  admission already bounds how many workers run at once, and the pool
+  is sized to that bound plus headroom, so port contention stays rare
+  and file-based fallback covers the rest.
+
 
 ## Mechanism 3 — the backlog: the Work Tracker and the refill cron
 

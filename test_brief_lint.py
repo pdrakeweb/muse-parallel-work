@@ -55,6 +55,15 @@ class TestBriefLint(unittest.TestCase):
             self.assertTrue(bl.lint_file(p)[0])
             self.assertFalse(bl.fix_file(p))  # second run changes nothing
 
+    def test_fix_block_carries_port_pool_rule(self):
+        self.assertIn(bl.PORT_POOL, bl.FIX_BLOCK)
+        self.assertIn("never", bl.PORT_LINE.lower())
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "brief.md"
+            p.write_text("Build a dashboard.\n", encoding="utf-8")
+            self.assertTrue(bl.fix_file(p))
+            self.assertIn(bl.PORT_LINE, p.read_text(encoding="utf-8"))
+
     def test_cli_exit_codes(self):
         with tempfile.TemporaryDirectory() as d:
             bad = Path(d) / "bad.md"

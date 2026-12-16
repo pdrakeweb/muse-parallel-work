@@ -52,7 +52,18 @@ STANDING_LINE = (
     "prose only as short labels, captions, and footnotes; convert prose findings into "
     "charts/tables rather than embedding paragraphs."
 )
-FIX_BLOCK = f"\n\n## Standing instruction\n\n{STANDING_LINE}\n"
+# Pre-approved local port pool (v0.2.5). Approval cards grant "Always allow"
+# per host+port with no all-ports grant, so local servers must stay inside a
+# small range the user approved once. Edit PORT_POOL to your approved range.
+PORT_POOL = "45211-45220"
+PORT_LINE = (
+    f"Local server ports: use only the pre-approved localhost port pool "
+    f"{PORT_POOL} for any local server, preview, or test harness. Never "
+    f"random or framework-default ports; if every pool port is busy, use "
+    f"file-based rendering instead of prompting for a new port approval. "
+    f"Concurrent workers take distinct ports from the pool."
+)
+FIX_BLOCK = f"\n\n## Standing instruction\n\n{STANDING_LINE}\n\n{PORT_LINE}\n"
 
 ARTIFACT_TYPES = {
     "artifact", "ui", "page", "webpage", "web-page", "dashboard", "tracker",

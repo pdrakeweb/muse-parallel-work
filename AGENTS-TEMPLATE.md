@@ -241,3 +241,16 @@ caches in `~/.cache`, config in home-relative config paths.
   light slots from spare RAM, total as their sum, breaker at ~2.5x
   vCPUs — then verify with the test suite in the skill
   (`python3 -m unittest test_governor`) before trusting the queue.
+
+## Pre-approved local port pool
+
+Local servers, previews, and test harnesses use only the pre-approved
+localhost port pool `45211-45220` (replace with your approved range).
+Approval cards grant "Always allow" per host+port with no all-ports
+grant, so random or framework-default ports re-prompt the user.
+Preferred port first, fallback only inside the pool, concurrent
+workers take distinct ports, and if every pool port is busy use
+file-based rendering instead of prompting for a new port. Build the
+pool once: spawn one listener per port, user approves each with
+"Always allow", verify all respond, tear down. The rule is injected
+into dispatched briefs by brief lint; memory alone does not enforce it.
