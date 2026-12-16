@@ -14,12 +14,12 @@ class TestBriefLint(unittest.TestCase):
         self.assertIn("missing", reason)
 
     def test_artifact_brief_with_line_passes(self):
-        ok, _ = bl.lint_text("Build a dashboard.\n\n" + bl.STANDING_LINE)
+        ok, _ = bl.lint_text("Build a dashboard.\n\n" + bl.STANDING_LINE + "\n" + bl.CHART_VERIFY_LINE)
         self.assertTrue(ok)
 
     def test_dash_and_whitespace_drift_still_passes(self):
         drifted = bl.STANDING_LINE.replace(" — ", "--").replace("; ", ";\n  ")
-        ok, _ = bl.lint_text("Make a tracker page.\n" + drifted)
+        ok, _ = bl.lint_text("Make a tracker page.\n" + drifted + "\n" + bl.CHART_VERIFY_LINE)
         self.assertTrue(ok)
 
     def test_plain_coding_brief_out_of_scope(self):
@@ -63,6 +63,10 @@ class TestBriefLint(unittest.TestCase):
             p.write_text("Build a dashboard.\n", encoding="utf-8")
             self.assertTrue(bl.fix_file(p))
             self.assertIn(bl.PORT_LINE, p.read_text(encoding="utf-8"))
+
+    def test_fix_block_carries_direct_build_rule(self):
+        self.assertIn(bl.DIRECT_BUILD_LINE, bl.FIX_BLOCK)
+        self.assertIn("direct-build", bl.DIRECT_BUILD_LINE)
 
     def test_cli_exit_codes(self):
         with tempfile.TemporaryDirectory() as d:

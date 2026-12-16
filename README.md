@@ -150,3 +150,19 @@ this README.
 `enqueue --placement-policy <policy>`. Status/detail:
 `governor.py remote-status`. Remote work uses per-job worktrees and
 artifact dirs; canonical clones stay untouched.
+
+### Direct build and OTA commands
+
+Any compile, build, test gate, OTA, flash, deploy, or remote SSH build
+command must record a governor slot before execution, even when the
+chat agent runs a single command directly instead of dispatching a
+sub-agent. Use `governor.py direct-build --title "..." --kind ota`
+(kind: compile/build/test/ota/flash/deploy/remote-ssh/other); it
+enqueues, admits, and marks running in one call. Remote placement
+consumes `remote_build` only — never local build slots or local total
+workers (example capacity: 10 remote + 3 local concurrent). Local
+placement consumes local build/total only. Heartbeat with
+`remote-heartbeat` while running and close `done`/`fail` at the end.
+Quick status/read checks are exempt. P1 emergency work may run first
+but records the slot immediately after.
+

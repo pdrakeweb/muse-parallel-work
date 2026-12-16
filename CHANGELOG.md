@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+- Direct build/OTA rule: chat-agent-direct compile/build/test/OTA/
+  flash/deploy/remote-SSH commands record a governor slot first via
+  `governor.py direct-build` (enqueue+admit+started), heartbeat, and
+  close done/fail. Remote placement consumes `remote_build` only,
+  never local build/total; test proves 10 remote + 3 local concurrent
+  admission. Status/remote-status show direct kind and separate
+  local/remote budgets. Brief-lint fix block carries the rule.
+
 ## 0.3.0
 
 - SSH remote build slots: `remote_build` budget separate from local

@@ -104,3 +104,12 @@ artifact/log/checkpoint/stale detail. Policy selector persists via
 `setPlacementPolicy` -> `governor.py set-placement-policy`.
 Policies: remote_first, local_first, remote_only, local_only;
 per-job enqueue override `placementPolicy`.
+
+## Direct build and OTA commands (v0.3.1)
+
+Snapshot/remote slot detail includes `direct_build` and `direct_kind`
+(compile/build/test/ota/flash/deploy/remote-ssh/other). Direct
+chat-agent commands record a slot via `governor.py direct-build`
+before execution. Budgets are separate: remote capacity (example 10)
+plus local build slots (example 3); remote items never consume local
+build/total, local items never consume remote.

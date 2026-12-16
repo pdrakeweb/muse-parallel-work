@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.3.0"
+version: "0.3.1"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -56,7 +56,10 @@ description: >
   remote_build budget (example 10 slots on a build host), tiered
   placement policy remote_first/local_first/remote_only/local_only,
   per-job override, local fallback, slot heartbeat/stale reporting,
-  and clickable governor-artifact detail.
+  and clickable governor-artifact detail. Version 0.3.1 adds the
+  direct build/OTA rule: single chat-agent-direct commands record a
+  slot via `direct-build` before execution; remote consumes
+  remote_build only (10 remote + 3 local example).
   Includes the AGENTS.md template that teaches agents the rules, plus a
   templates pack (janitor cron body, refill cron body, install
   checklist).
@@ -957,3 +960,19 @@ host health, and per-slot job/worktree/artifact/log/checkpoint/stale
 detail for clickable artifact views. Canonical source clones stay
 untouched; remote work happens in per-job worktrees, outputs in
 per-job artifact dirs, shared caches only where safe.
+
+### Direct build and OTA commands
+
+Any compile, build, test gate, OTA, flash, deploy, or remote SSH build
+command must record a governor slot before execution, even when the
+chat agent runs a single command directly instead of dispatching a
+sub-agent. Use `governor.py direct-build --title "..." --kind ota`
+(kind: compile/build/test/ota/flash/deploy/remote-ssh/other); it
+enqueues, admits, and marks running in one call. Remote placement
+consumes `remote_build` only — never local build slots or local total
+workers (example capacity: 10 remote + 3 local concurrent). Local
+placement consumes local build/total only. Heartbeat with
+`remote-heartbeat` while running and close `done`/`fail` at the end.
+Quick status/read checks are exempt. P1 emergency work may run first
+but records the slot immediately after.
+

@@ -130,3 +130,7 @@ All fields required.
 `getSnapshot` includes `remoteBuild` used/free/capacity, host health,
 policy, and per-slot clickable detail. `enqueueItem` accepts optional
 `placementPolicy` per-job override.
+
+Direct-build items carry `direct_build: true` and `direct_kind` in
+item/slot detail. Usage counts remote under `remote_build` only;
+local `build`/`total` exclude remote items.

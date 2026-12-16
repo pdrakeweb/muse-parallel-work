@@ -485,6 +485,8 @@ def remote_status(store, snapshot=None, now=None):
             "artifact_dir": it.get("remote_artifact_dir"),
             "log_path": it.get("remote_log_path"),
             "checkpoint_state": it.get("remote_checkpoint_state"),
+            "direct_build": bool(it.get("direct_build")),
+            "direct_kind": it.get("direct_kind"),
             "checkpoint_age_s": None if hb is None else max(0, int(now - hb)),
             "stale": bool(hb is not None and now - hb > stale_min * 60),
         })
@@ -1869,6 +1871,54 @@ def do_remote_heartbeat(store, item_id, state=None, now=None):
         store.release_lock()
 
 
+DIRECT_BUILD_KINDS = ("compile", "build", "test", "ota", "flash", "deploy", "remote-ssh", "other")
+
+def do_direct_build(store, title, kind="build", cls="P2", owner_chat_id=None,
+                    brief_file=None, brief_text=None, worker=None,
+                    placement_policy=None, snapshot=None, now=None, load1=None):
+    """Record a chat-agent-direct build/OTA/flash/deploy command.
+
+    Enqueue + admit + started in one call so a single direct command
+    (e.g. ESPHome OTA over SSH) consumes exactly one build slot:
+    remote_build when placed remote, local build otherwise. Remote
+    placement never consumes local build/total budgets. Caller must
+    heartbeat (remote-heartbeat) and close done/fail.
+    """
+    if kind not in DIRECT_BUILD_KINDS:
+        raise GovernorError("direct kind must be one of: %s" % ", ".join(DIRECT_BUILD_KINDS))
+    now = time.time() if now is None else now
+    text = brief_text or ("# %s\n\nDirect %s command recorded under governor. "
+                          "Heartbeat while running; close done/fail at end.\n" % (title, kind))
+    enq = do_enqueue(store, title, cls=cls, resource="build",
+                     owner_chat_id=owner_chat_id, brief_file=brief_file,
+                     brief_text=text, placement_policy=placement_policy, now=now)
+    item_id = enq["id"]
+    store.acquire_lock()
+    try:
+        it = store.state["items"][item_id]
+        it["direct_build"] = True
+        it["direct_kind"] = kind
+        store.save_state()
+    finally:
+        store.release_lock()
+    adm = do_admit(store, snapshot or {"agents": [], "cron_active": []},
+                   now=now, load1=load1)
+    if item_id not in adm["admitted"]:
+        return {"id": item_id, "state": "queued", "direct_build": True,
+                "direct_kind": kind, "admitted": False,
+                "remote_build": adm["remote_build"]}
+    do_started(store, item_id, worker or "direct:chat", now=now)
+    it = store.state["items"][item_id]
+    return {"id": item_id, "state": "running", "direct_build": True,
+            "direct_kind": kind, "admitted": True,
+            "placement": it.get("placement"), "remote_slot": it.get("remote_slot"),
+            "remote_host": it.get("remote_host"),
+            "worktree": it.get("remote_worktree"),
+            "artifact_dir": it.get("remote_artifact_dir"),
+            "log_path": it.get("remote_log_path"),
+            "remote_build": remote_status(store, snapshot, now)}
+
+
 def do_close(store, item_id, outcome, error=None, now=None):
     now = time.time() if now is None else now
     store.acquire_lock()
@@ -1904,7 +1954,7 @@ def status_text(store, now=None, load1=None):
     u = usage(items, None, limits)
     lines = []
     lines.append("Parallelism governor status (%s)" % now_iso(now))
-    lines.append("Limits: build %d, light %d, total %d, urgent %d | load1 %.2f "
+    lines.append("Limits: local build %d, light %d, local total %d, urgent %d | load1 %.2f "
                  "(circuit breaker at %.1f) | aging +1 class per %s min, cap %s"
                  % (lim(limits, "budgets", "build_slots", 1),
                     lim(limits, "budgets", "light_slots", 4),
@@ -1925,16 +1975,19 @@ def status_text(store, now=None, load1=None):
                     "IN FORCE" if gates.get("interim_cap_in_force") else "retired"))
     active = [it for it in items.values() if it["state"] in ("admitted", "running")]
     active.sort(key=lambda it: (it["state"], it.get("started_at") or 0))
-    lines.append("Running/admitted (%d workers: build %d/%d, light %d/%d, total %d/%d, urgent %d/%d):"
+    lines.append("Running/admitted (%d workers: local build %d/%d, remote build %d/%d, light %d/%d, local total %d/%d, urgent %d/%d):"
                  % (len(active), u["build"], lim(limits, "budgets", "build_slots", 1),
+                    u["remote_build"], rs["capacity"],
                     u["light"], lim(limits, "budgets", "light_slots", 4),
                     u["total"], lim(limits, "budgets", "total_workers", 5),
                     u["urgent"], lim(limits, "budgets", "urgent_slots", 0)))
     for it in active:
         since = it.get("started_at") or it.get("admitted_at") or now
         tag = " URGENT:%s" % it["urgent"] if is_urgent(it) else ""
-        lines.append("  - [%s %s %s%s] %s — %s — %d min — %s"
-                     % (it["state"], it["class"], it["resource"], tag,
+        place = (" remote slot %s" % it.get("remote_slot")) if it.get("placement") == "remote" else (" local" if it["resource"] == "build" else "")
+        direct = " direct:%s" % it.get("direct_kind") if it.get("direct_build") else ""
+        lines.append("  - [%s %s %s%s%s%s] %s — %s — %d min — %s"
+                     % (it["state"], it["class"], it["resource"], place, direct, tag,
                         it["title"],
                         it["id"], max(0, int((now - since) / 60)),
                         it.get("owner_chat_name") or it.get("owner_chat_id") or "?"))
@@ -2133,6 +2186,16 @@ def main(argv=None):
     p.add_argument("--id", required=True)
     p.add_argument("--error")
 
+    p = sub.add_parser("direct-build", help="record a chat-agent-direct compile/build/test/OTA/flash/deploy/remote-SSH command: enqueue+admit+started, one slot")
+    p.add_argument("--title", required=True)
+    p.add_argument("--kind", default="build", choices=list(DIRECT_BUILD_KINDS))
+    p.add_argument("--class", dest="cls", default="P2", choices=["P2", "P3", "P4"])
+    p.add_argument("--owner-chat-id")
+    p.add_argument("--brief-file")
+    p.add_argument("--brief-text")
+    p.add_argument("--worker", default="direct:chat")
+    p.add_argument("--placement-policy", choices=list(PLACEMENT_POLICIES), default=None)
+    p.add_argument("--snapshot")
     sub.add_parser("status")
     sub.add_parser("remote-status")
     p = sub.add_parser("set-placement-policy")
@@ -2248,6 +2311,13 @@ def main(argv=None):
         elif args.cmd == "fail":
             print(json.dumps(do_close(store, args.id, "failed",
                                       error=args.error)))
+        elif args.cmd == "direct-build":
+            print(json.dumps(do_direct_build(
+                store, args.title, kind=args.kind, cls=args.cls,
+                owner_chat_id=args.owner_chat_id, brief_file=args.brief_file,
+                brief_text=args.brief_text, worker=args.worker,
+                placement_policy=args.placement_policy,
+                snapshot=_load_snapshot(args.snapshot))))
         elif args.cmd == "status":
             load_override = os.environ.get("GOVERNOR_LOAD1")
             print(status_text(store,

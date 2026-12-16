@@ -63,7 +63,22 @@ PORT_LINE = (
     f"file-based rendering instead of prompting for a new port approval. "
     f"Concurrent workers take distinct ports from the pool."
 )
-FIX_BLOCK = f"\n\n## Standing instruction\n\n{STANDING_LINE}\n\n{PORT_LINE}\n"
+CHART_VERIFY_LINE = (
+    "Chart verification (Pete, Nov 27, 2026): legibility is NOT verification. Every chart, "
+    "gauge, bar, or plot must be verified numerically before the build is reported done — "
+    "each plotted value, threshold line, and bar length checked against its own axis and "
+    "labels from the source numbers, with a screenshot of the chart itself as evidence. "
+    "Any misplaced value is a failed build."
+)
+DIRECT_BUILD_LINE = (
+    "Direct build/OTA rule (Pete, Dec 16, 2026): any compile, build, test gate, "
+    "OTA, flash, deploy, or remote SSH build command, even a single chat-agent-direct "
+    "command, must first record a governor slot (governor.py direct-build) before "
+    "execution; remote placement consumes remote_build only, never local build/total. "
+    "Heartbeat while running and close done/fail. Quick status/read checks exempt; "
+    "P1 emergency records the slot immediately after."
+)
+FIX_BLOCK = f"\n\n## Standing instruction\n\n{STANDING_LINE}\n\n{PORT_LINE}\n\n{CHART_VERIFY_LINE}\n\n{DIRECT_BUILD_LINE}\n"
 
 ARTIFACT_TYPES = {
     "artifact", "ui", "page", "webpage", "web-page", "dashboard", "tracker",

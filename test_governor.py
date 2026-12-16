@@ -1934,3 +1934,36 @@ class TestRemoteBuild(GovernorCase):
         rs = gov.remote_status(self.store, now=T0 + 2)
         self.assertEqual(rs["slots"][0]["checkpoint_state"], "compiling")
         self.assertFalse(rs["slots"][0]["stale"])
+
+    def test_ten_remote_plus_three_local_separate_budgets(self):
+        self.store.limits["remote_build"]["capacity"] = 10
+        self.store.limits["budgets"]["build_slots"] = 3
+        self.store.limits["budgets"]["total_workers"] = 10
+        ids = [self.enqueue("capacity build %d" % i, resource="build")["id"]
+               for i in range(13)]
+        out = self.admit()
+        places = [out["placements"][i]["placement"] for i in ids]
+        self.assertEqual(places.count("remote"), 10)
+        self.assertEqual(places.count("local"), 3)
+        u = gov.usage(self.items(), None, self.store.limits)
+        self.assertEqual(u["remote_build"], 10)
+        self.assertEqual(u["build"], 3)
+        self.assertEqual(u["total"], 3)
+        self.assertIn("local build 3/3, remote build 10/10",
+                      gov.status_text(self.store, now=T0, load1=0.1))
+
+    def test_direct_ota_records_remote_slot_only(self):
+        out = gov.do_direct_build(self.store, "ATOM OTA", kind="ota",
+                                  owner_chat_id="chat", now=T0, load1=0.1)
+        self.assertTrue(out["admitted"])
+        self.assertEqual(out["placement"], "remote")
+        self.assertEqual(out["remote_slot"], 1)
+        u = gov.usage(self.items(), None, self.store.limits)
+        self.assertEqual((u["remote_build"], u["build"], u["total"]), (1, 0, 0))
+        rs = gov.remote_status(self.store, now=T0)
+        self.assertTrue(rs["slots"][0]["direct_build"])
+        self.assertEqual(rs["slots"][0]["direct_kind"], "ota")
+        self.assertIn("direct:ota", gov.status_text(self.store, now=T0, load1=0.1))
+        gov.do_remote_heartbeat(self.store, out["id"], "uploading", now=T0 + 5)
+        gov.do_close(self.store, out["id"], "done", now=T0 + 10)
+        self.assertEqual(gov.remote_status(self.store)["used"], 0)
