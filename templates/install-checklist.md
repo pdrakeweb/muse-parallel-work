@@ -30,7 +30,7 @@
       (reference 10). The shipped numbers are the reference deployment's,
       not defaults to copy.
 - [ ] Verify: `cd {{GOVERNOR_DIR}} && python3 -m unittest test_governor`
-      (151 tests) and `python3 governor.py status`.
+      (164 tests) and `python3 governor.py status`.
 - [ ] Fill in `AGENTS-TEMPLATE.md` and paste it into the AGENTS.md the
       runtime loads. Operate chat dispatch under the interim cap +
       governor procedure from this point on; the cap stays in force for

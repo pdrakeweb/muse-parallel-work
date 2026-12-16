@@ -972,7 +972,7 @@ The full sequence, with verification at each step, is
    `metrics.jsonl` on first use.
 3. Tune `limits.yaml` per the procedure above.
 4. Verify: `cd <governor-dir> && python3 -m unittest test_governor`
-   (151 tests) and `python3 governor.py status`.
+   (164 tests) and `python3 governor.py status`.
 5. Paste the filled-in `AGENTS-TEMPLATE.md` section into your AGENTS.md.
    Operate under the interim cap + governor procedure together from here
    on; the cap remains in force for chat dispatch through every later
@@ -998,7 +998,7 @@ The full sequence, with verification at each step, is
 | `governor.py` | The reference implementation (stdlib-only Python 3). |
 | `brief_lint.py` | Rejects governor briefs whose output becomes an artifact/UI but lack the user's standing artifact instruction; `--fix` appends it. |
 | `test_brief_lint.py` | Unittest suite for brief_lint.py. |
-| `test_governor.py` | 151-test unittest suite for governor.py. |
+| `test_governor.py` | 164-test unittest suite for governor.py. |
 | `templates/governor-queue-artifact.md` | Governor Queue artifact definition: budget labels/bars, direct-build and lease rendering, numeric verification. |
 | `limits.yaml` | Template limits with tuning guidance. |
 | `DESIGN.md` | The full design and decision record, incl. the council-modifications addendum and the v0.2.0 status correction. |
