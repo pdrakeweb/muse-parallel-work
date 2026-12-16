@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.5
+
+- Dispatch-owner strictness: `enqueue` and `direct-build` fail fast —
+  before any queue or brief write — without a valid owner:
+  `--owner-chat-id` and/or `--owner-chat-name` for chat-owned work
+  (Home Assistant work carries the HA chat's id and name), or the new
+  `--system-owner <name>` for janitor/refill maintenance (stored as
+  `system_owner` plus `owner_chat_name: system:<name>`). Brief
+  frontmatter (`owner_chat_id:` / `owner_chat_name:` / `system_owner:`)
+  may supply the owner instead of flags; flag/frontmatter disagreement
+  and placeholder owners (`unknown`, `<id>`, blank) are refused.
+  `brief_lint.py --require-owner` checks frontmatter standalone and
+  `--fix` never invents an owner. Admission sanity now also flags
+  invalid owners and brief/item owner mismatch; new `set-owner`
+  retrofits a live legacy item. 17 new tests.
+
+## 0.3.4
+
+- Audit sync with the v0.3.2 work distribution across every surface:
+  interim cap and budgets sections, README, AGENTS template, install
+  checklist, and limits comments no longer state the retired
+  4-build/8-light cap or 1/4/5 budgets; test counts corrected to the
+  shipped suite (151 governor tests). Owner strict at admission
+  documented (ownerless items fail the sanity check, never admitted).
+  Governor Queue artifact rendering specified in
+  `templates/governor-queue-artifact.md`: labels `Build remote x/10 |
+  local y/3`, `Light a/25`, `Total b/25`, separate remote/local bars
+  (numerators/denominators never combined), direct-build badge,
+  transient lease chip, numeric verification. Limits template host
+  values genericized. Scripts unchanged from v0.3.3 (identical to the
+  live governor).
+
 ## 0.3.3
 
 - Absent-worker reconciliation fix: snapshot omission no longer

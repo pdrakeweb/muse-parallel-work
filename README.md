@@ -17,7 +17,7 @@ It has six layers, in adoption order:
    passes against build/light/total budgets, aging so nothing starves, a
    load circuit breaker, and reservations for scheduled jobs. Included
    here as working code (`governor.py`, stdlib-only Python) with a
-   21-test suite, the full design record (`DESIGN.md`), and the
+   151-test suite, the full design record (`DESIGN.md`), and the
    validation procedure (`REPLAY.md`).
 4. **The backlog and refill** — a general Work Tracker (projects
    General/LLMdil, six statuses, workstreams as fields and filters) as
@@ -66,11 +66,14 @@ built from that incident.
    reference deployment lost a build cache and linker installed in
    `/usr/local` to exactly that, under an hour after installing them.
 3. **Tune `limits.yaml` to your hardware.** The shipped numbers
-   (build 1, light 4, total 5, breaker at load 5.0) are calibrated to a
-   2 vCPU / 7 GB VM where one build already saturates both cores.
+   (Light/Total 25 agent sessions, Build remote 10 | local 3 execution,
+   light guard load1 12, breaker 15) are the reference deployment's:
+   sessions are latency-bound, build execution is priced separately and
+   mostly remote. The original 1/4/5 calibration priced sessions as
+   builds; do not resurrect it.
    Measure your host first — vCPUs, RAM, one real build's peak — and
    scale by the arithmetic in the template's comments, not by preference.
-4. Verify: `python3 -m unittest test_governor` (72 tests) and
+4. Verify: `python3 -m unittest test_governor` (151 tests) and
    `python3 governor.py status`.
 5. Paste the filled-in section from `AGENTS-TEMPLATE.md` into the
    AGENTS.md your agent runtime loads. That template carries the dispatch
@@ -133,7 +136,7 @@ this README.
 | `templates/install-checklist.md` | The combined install checklist (governor → tracker → refill → janitor). |
 | `VERSION` | Skill version. |
 | `governor.py` | The reference implementation. |
-| `test_governor.py` | 72 tests covering budgets, promotion order, aging, fan-out, reservations, the breaker, locking, the janitor snapshot, checkpoint heartbeats, checkpoint-line generation, malformed-checkpoint flagging, and the CLI. |
+| `test_governor.py` | 151 tests covering budgets, promotion order, aging, fan-out, reservations, the breaker, locking, the janitor snapshot, checkpoint heartbeats, checkpoint-line generation, malformed-checkpoint flagging, and the CLI. |
 | `limits.yaml` | Template limits with tuning guidance. |
 | `DESIGN.md` | The design and decision record, including the council-modifications addendum. |
 | `REPLAY.md` | The load-replay validation procedure. |
@@ -156,7 +159,7 @@ artifact dirs; canonical clones stay untouched.
 Any compile, build, test gate, OTA, flash, deploy, or remote SSH build
 command must record a governor slot before execution, even when the
 chat agent runs a single command directly instead of dispatching a
-sub-agent. Use `governor.py direct-build --title "..." --kind ota`
+sub-agent. Use `governor.py direct-build --title "..." --kind ota --owner-chat-id <id> --owner-chat-name "<chat name>"` (owner mandatory as for enqueue, or `--system-owner <name>`)
 (kind: compile/build/test/ota/flash/deploy/remote-ssh/other); it
 enqueues, admits, and marks running in one call. Remote placement
 consumes `remote_build` only — never local build slots or local total
@@ -168,4 +171,4 @@ but records the slot immediately after.
 
 
 
-Work distribution (v0.3.2): agent sessions are light/local, Light/Total capacity 25 with VM load guard. Remote build capacity 10 is only actual compile/test/OTA/flash/deploy/remote-SSH execution; local build 3. Light session: `governor.py remote-lease --id <item> --kind <kind>` before execution, `remote-release` after. Labels: Build remote x/10 | local y/3, Light a/25, Total b/25.
+Work distribution (v0.3.2, audited v0.3.4): agent sessions are light/local, Light/Total capacity 25 with VM load guard. Remote build capacity 10 is only actual compile/test/OTA/flash/deploy/remote-SSH execution; local build 3. Light session: `governor.py remote-lease --id <item> --kind <kind>` before execution, `remote-release` after. Labels: Build remote x/10 | local y/3, Light a/25, Total b/25. Owner is strict at enqueue (v0.3.5): ownerless enqueue/direct-build is refused before any write; chat id/name, `--system-owner janitor|refill`, or brief-frontmatter owner required. Janitor absent-worker rules: v0.3.3 (complete-snapshot attestation, sustained absence, heartbeats). Artifact rendering: `templates/governor-queue-artifact.md`.

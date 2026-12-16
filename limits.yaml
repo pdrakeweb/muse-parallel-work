@@ -1,25 +1,30 @@
 # Parallelism governor limits — TEMPLATE.
 #
-# This is the single place the governor's numbers live. The values below are
-# the REFERENCE deployment's, calibrated to a measured 2 vCPU / 7 GB RAM VM
-# where one cargo build already fans rustc across both cores and peaks at
-# multiple GB. Do NOT adopt them by preference: measure your host first
-# (vCPUs, RAM total and available under load, what one build of your largest
-# project peaks at), then scale:
+# This is the single place the governor's numbers live. Sessions and
+# build execution are priced separately (v0.3.2 work distribution):
 #
-#   build_slots   ≈ cores - 1, and also bounded by RAM: one build's peak RSS
-#                   plus the runtime must fit in available RAM with headroom.
-#                   On the reference box both calculations give 1.
-#   light_slots   Light workers are latency-bound (network/inference), not
-#                   CPU-bound; ~150-250 MB each. 4 fit beside one build on
-#                   7 GB. Scale with spare RAM, not with cores.
-#   total_workers The backstop: build_slots + light_slots on the reference
-#                   box (1 + 4 = 5). It keeps mixed loads honest.
-#   loadavg_threshold (circuit breaker) ≈ 2.5x vCPUs on the reference box
-#                   (5.0 on 2 vCPUs). No admissions while load1 exceeds it.
+#   light_slots   Agent sessions are light/local and latency-bound
+#                 (network/inference), not CPU-bound. Reference: 25.
+#   total_workers The session backstop; reference equals light_slots
+#                 (25), so sessions alone can fill it. Labels:
+#                 Light a/25, Total b/25.
+#   build_slots   LOCAL build execution only (compile/test/OTA/flash/
+#                 deploy on this host): ~cores - 1, bounded by RAM.
+#                 Reference: 3.
+#   remote_build  Remote build execution capacity, separate budget,
+#                 consumed only via transient remote-lease or a
+#                 direct-build record. Reference: 10.
+#                 Labels: Build remote x/10 | local y/3.
+#   light_loadavg_threshold  Load guard: new light admissions pause
+#                 above it (reference 12.0).
+#   loadavg_threshold        Circuit breaker: no non-urgent local
+#                 admissions above it (reference 15.0).
 #
-# The governor reads this file with a tiny built-in parser: keep it flat,
-# two levels, `key: value`, no lists or nesting beyond what you see here.
+# Do NOT adopt the reference numbers by preference: measure your host
+# first (vCPUs, RAM under load, one build's peak RSS, session cost),
+# then scale. The governor reads this file with a tiny built-in
+# parser: keep it flat, two levels, `key: value`, no lists or nesting
+# beyond what you see here.
 budgets:
   build_slots: 3
   light_slots: 25
@@ -67,10 +72,10 @@ remote_build:
   # Placement: remote_first | local_first | remote_only | local_only.
   capacity: 10
   placement_policy: remote_first
-  host_name: prometheus
-  host_address: 100.102.115.106
-  host_user: Peter
+  host_name: build-host
+  host_address: build-host.example.invalid
+  host_user: build-user
   available: false
   stale_minutes: 15
-  worktree_root: C:\Users\Peter\Source\.muse-worktrees
-  artifact_root: C:\Users\Peter\Source\.muse-artifacts
+  worktree_root: /home/build-user/.muse-worktrees
+  artifact_root: /home/build-user/.muse-artifacts

@@ -4,8 +4,12 @@
 > when an item is enqueued. It contains everything a worker needs, so any
 > dispatcher session — not only the chat that originated the request — can
 > start the item correctly hours later. This is a worked example with the
-> names generalized.
+> names generalized. The frontmatter declares the dispatch owner;
+> enqueue refuses ownerless work (flags may supply it instead).
 
+---
+owner_chat_id: <dispatching-chat-id>
+owner_chat_name: <dispatching chat name>
 ---
 
 # Fix the export-timeout defect in the report service

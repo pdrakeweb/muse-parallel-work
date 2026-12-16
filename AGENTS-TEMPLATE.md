@@ -6,7 +6,7 @@
 > - `{{GOVERNOR_DIR}}` — the governor directory, under the home directory
 >   (reference value: `~/workspace/parallelism-governor`).
 > - `{{LIMITS_SUMMARY}}` — your tuned budgets in one line (reference value:
->   `build 1, light 4, total 5`).
+>   `Light/Total 25, Build remote 10 | local 3`).
 > - `{{WORK_TRACKER_SLUG}}` — the Work Tracker artifact's Space slug
 >   (reference value: `llm-service-manager-work-tracker`).
 > - `{{GOVERNOR_GOAL_WORKSPACE}}` — the goal workspace holding the
@@ -79,10 +79,13 @@ This cap and the governor procedure apply together — including after the
 self-contained janitor is enabled — and where they conflict, the stricter
 limit wins:
 
-- At most 4 build-heavy subagents (cargo/npm builds, test gates) run
-  concurrently across ALL chats combined. Further build-heavy dispatches
-  queue and start as slots free.
-- Light work (research, docs, reads, analysis) may run up to 8 concurrent.
+- Agent sessions are light/local: at most 25 concurrent across ALL
+  chats combined (Light 25, Total 25), load guard delays new admissions.
+- Build execution is separate: 10 remote + 3 local, consumed only by
+  actual compile/test/OTA/flash/deploy/remote-SSH execution via
+  transient `remote-lease`/`remote-release` from a light session or a
+  chat-direct `direct-build` record. Labels: `Build remote x/10 |
+  local y/3`, `Light a/25`, `Total b/25`.
 - A coordinator's fan-out counts against the same budgets — the
   coordinator is not a loophole.
 - Before dispatching into an already-loaded system, check the live worker
@@ -101,7 +104,8 @@ every chat:
 
 - Enqueue before you spawn: write the item's self-contained brief under
   `{{GOVERNOR_DIR}}/briefs/`, then run
-  `python3 {{GOVERNOR_DIR}}/governor.py enqueue --title "..." --class P2|P3|P4 --resource build|light --owner-chat-id <id> --brief-file <path>`
+  `python3 {{GOVERNOR_DIR}}/governor.py enqueue --title "..." --class P2|P3|P4 --resource build|light --owner-chat-id <id> --owner-chat-name "<chat name>" --brief-file <path>`
+  Owner is mandatory and enforced at enqueue (Dec 16, 2026): `enqueue`/`direct-build` refuse — before any queue or brief write — without `--owner-chat-id` and/or `--owner-chat-name` (work a chat owns; Home Assistant work carries the HA chat's id and name) or `--system-owner <name>` (janitor/refill maintenance no chat owns; stored as `system_owner` + `owner_chat_name: system:<name>`). Brief frontmatter `owner_chat_id:`/`owner_chat_name:`/`system_owner:` may supply it instead of flags; flag/frontmatter disagreement and placeholder owners are refused. Admission sanity still catches legacy/corrupt items; `set-owner --id <id> ...` retrofits a live item.
   (add `--idempotency-key` for work with a natural key, e.g. a branch
   name; `--fanout N` for a coordinator bundle; `--depends-on <id>` for
   ordering). Then run one admission pass: take the current worker snapshot
@@ -279,8 +283,9 @@ artifact dirs; canonical clones stay untouched.
 Any compile, build, test gate, OTA, flash, deploy, or remote SSH build
 command must record a governor slot before execution, even when the
 chat agent runs a single command directly instead of dispatching a
-sub-agent. Use `governor.py direct-build --title "..." --kind ota`
-(kind: compile/build/test/ota/flash/deploy/remote-ssh/other); it
+sub-agent. Use `governor.py direct-build --title "..." --kind ota --owner-chat-id <id> --owner-chat-name "<chat name>"`
+(kind: compile/build/test/ota/flash/deploy/remote-ssh/other; owner
+mandatory as for enqueue, or `--system-owner <name>`); it
 enqueues, admits, and marks running in one call. Remote placement
 consumes `remote_build` only — never local build slots or local total
 workers (example capacity: 10 remote + 3 local concurrent). Local

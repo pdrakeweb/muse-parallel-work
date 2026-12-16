@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.3.3"
+version: "0.3.5"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -69,6 +69,19 @@ description: >
   `running_absent_minutes` from first observation. Incomplete
   snapshots never reap; direct-build workers are never reaped for
   absence; held reaps are reported as `absent_held` with reasons.
+  Version 0.3.4 is an audit sync: every surface (interim cap, budgets,
+  README, templates, limits comments, test counts) now states the
+  v0.3.2 work distribution instead of the retired 4-build/8-light cap
+  and 1/4/5 budgets; owner is strict at admission (an item with no
+  owner chat fails the pre-admission sanity check and is never
+  admitted); and the Governor Queue artifact rendering is specified
+  in `templates/governor-queue-artifact.md` (labels `Build remote
+  x/10 | local y/3`, `Light a/25`, `Total b/25`; remote and local
+  numerators/denominators never combined). Version 0.3.5 adds
+  dispatch-owner strictness at enqueue: ownerless work is refused
+  before any write (chat id/name, explicit `--system-owner
+  janitor|refill`, or brief-frontmatter owner), admission sanity flags
+  invalid/mismatched owners, and `set-owner` retrofits live items.
   Includes the AGENTS.md template that teaches agents the rules, plus a
   templates pack (janitor cron body, refill cron body, install
   checklist).
@@ -198,10 +211,14 @@ the hardware serves well."
 
 Resource limits are arithmetic, not vibes. Measure the host first: vCPUs,
 RAM total and available under load, and what one build of your largest
-project actually peaks at. The reference numbers (build 1, light 4, total
-5, breaker at load1 5.0) are calibrated to a 2 vCPU / 7 GB VM where one
-cargo build fans rustc across both cores and peaks at multiple GB — both
-the cores−1 rule and the RAM envelope independently give build = 1 there.
+project actually peaks at. The reference numbers (agent sessions light/total 25 with a load
+guard; build *execution* 10 remote + 3 local; light guard load1 12,
+breaker 15) are calibrated to the reference deployment: agent sessions
+are latency-bound and cheap, while compile/test execution is priced
+separately and mostly offloaded to the remote build host. The original
+Oct 2026 calibration (build 1, light 4, total 5, breaker 5.0 on a
+2 vCPU / 7 GB VM where one cargo build fans rustc across both cores)
+priced *sessions* as if they were builds; v0.3.2 separated the two.
 On a bigger host the numbers scale by the same arithmetic (see the tuning
 guidance in `limits.yaml`). Never copy the reference numbers onto
 unmeasured hardware.
@@ -216,11 +233,17 @@ governs admission order only: nothing preempts or kills running work.
 The pre-governor mechanism, and the standing fallback whenever the
 governor is unavailable:
 
-- At most **4 build-heavy** sub-agents (cargo/npm builds, test gates) run
-  concurrently across **all chats combined**. Further build-heavy
-  dispatches queue and start as slots free.
-- **Light work** (research, docs, reads, analysis) may run up to **8**
-  concurrent.
+- **Agent sessions are light/local: at most 25** concurrent across all
+  chats combined (Light 25, Total 25), with a VM load guard delaying
+  new admissions when load is high. A session doing research, planning,
+  UI, or code edits counts once against Light/Total — never against
+  Build.
+- **Build execution is priced separately: 10 remote + 3 local.**
+  Only actual compile/test/OTA/flash/deploy/remote-SSH execution
+  consumes a build slot — a light session leases one transiently
+  (`remote-lease`/`remote-release`) or a chat-direct command records
+  one (`direct-build`); see Mechanism 2. Labels everywhere:
+  `Build remote x/10 | local y/3`, `Light a/25`, `Total b/25`.
 - A coordinator's fan-out counts against the same budgets — the
   coordinator is not a loophole.
 - Before dispatching into an already-loaded system, check the live worker
@@ -262,7 +285,8 @@ the operating summary.
    report-back requirements, preconditions, and a checkpoint/resume
    pointer for long jobs.
 2. **Enqueue.**
-   `python3 <governor-dir>/governor.py enqueue --title "..." --class P2|P3|P4 --resource build|light --owner-chat-id <id> --brief-file <path>`
+   `python3 <governor-dir>/governor.py enqueue --title "..." --class P2|P3|P4 --resource build|light --owner-chat-id <id> --owner-chat-name "<chat name>" --brief-file <path>`
+   Owner is mandatory and enforced at enqueue (Dec 16, 2026): `enqueue`/`direct-build` refuse — before any queue or brief write — without `--owner-chat-id` and/or `--owner-chat-name` (work a chat owns; Home Assistant work carries the HA chat's id and name) or `--system-owner <name>` (janitor/refill maintenance no chat owns; stored as `system_owner` + `owner_chat_name: system:<name>`). Brief frontmatter `owner_chat_id:`/`owner_chat_name:`/`system_owner:` may supply it instead of flags; flag/frontmatter disagreement and placeholder owners are refused. Admission sanity still catches legacy/corrupt items; `set-owner --id <id> ...` retrofits a live item.
    Add `--idempotency-key` for work with a natural key (e.g. a branch
    name) — a duplicate key against a queued/admitted/running item returns
    the existing item instead of creating a second. Add `--fanout N` for a
@@ -316,6 +340,12 @@ line is rejected before any queue write (fix with `brief_lint.py --fix
 <brief>` and re-enqueue). Never bypass a rejection — fix the brief.
 Tests: `test_brief_lint.py` (`python3 -m unittest test_brief_lint`).
 
+The brief may also declare the dispatch owner in frontmatter
+(`owner_chat_id:` / `owner_chat_name:` / `system_owner:`);
+`brief_lint.py --require-owner <brief>` validates it standalone.
+Enqueue accepts flag or frontmatter owner and refuses when neither is
+valid — `--fix` appends standing rules but never invents an owner.
+
 ### Priority classes
 
 | Class | Meaning | Queued? |
@@ -347,15 +377,28 @@ Tests: `test_brief_lint.py` (`python3 -m unittest test_brief_lint`).
 
 ### Budgets, breaker, reservations
 
-- **Build slots: 1** in the reference `limits.yaml` — one worker that
-  compiles or runs heavy test gates holds the slot through its build
-  *and* its gates (gates are phases of the item, not separate
-  admissions).
-- **Light slots: 4. Total workers: 5.** The total is the backstop: 5
-  light workers with no builder still consume every slot.
-- **Circuit breaker:** no admissions while 1-minute load average exceeds
-  the threshold (5.0 in the reference limits), checked from
-  `/proc/loadavg` on every pass.
+- **Agent sessions: Light 25, Total 25** in the reference
+  `limits.yaml`. Every dispatched session is light/local; the total is
+  the backstop and equals the light cap, so sessions alone can fill it.
+- **Build execution: remote 10, local 3** (`remote_build.capacity` +
+  `budgets.build_slots`). Only actual compile/test/OTA/flash/deploy/
+  remote-SSH execution consumes these, via transient `remote-lease`
+  from a light session or a `direct-build` record; a session never
+  holds a build slot for its whole lifetime. Remote execution never
+  counts against local build or Total; local execution counts against
+  local build and Total.
+- **Load guard + circuit breaker:** new light admissions pause above
+  `light_loadavg_threshold` (12.0 reference); no non-urgent local
+  admissions above `loadavg_threshold` (15.0 reference), checked from
+  `/proc/loadavg` on every pass. Load delays dispatch, never chat.
+- **Owner is strict (v0.3.5):** enqueue/direct-build refuse ownerless
+  work before any write — `--owner-chat-id`/`--owner-chat-name` for
+  chat-owned work (Home Assistant work carries the HA chat's id and
+  name), `--system-owner <name>` for janitor/refill maintenance, or the
+  same fields in brief frontmatter. Admission sanity still refuses a
+  legacy/corrupt ownerless or invalid-owner item (`missing owner` /
+  `invalid owner`), strikes it per pass, and fails it at the
+  no-progress threshold; `set-owner` retrofits a live item.
 - **Cron reservations:** scheduled jobs fire on their own schedule; the
   governor cannot admit, delay, or preempt them. Their footprints are
   declared in `limits.yaml` (reference: hourly email triage 1
@@ -929,7 +972,7 @@ The full sequence, with verification at each step, is
    `metrics.jsonl` on first use.
 3. Tune `limits.yaml` per the procedure above.
 4. Verify: `cd <governor-dir> && python3 -m unittest test_governor`
-   (72 tests) and `python3 governor.py status`.
+   (151 tests) and `python3 governor.py status`.
 5. Paste the filled-in `AGENTS-TEMPLATE.md` section into your AGENTS.md.
    Operate under the interim cap + governor procedure together from here
    on; the cap remains in force for chat dispatch through every later
@@ -955,7 +998,8 @@ The full sequence, with verification at each step, is
 | `governor.py` | The reference implementation (stdlib-only Python 3). |
 | `brief_lint.py` | Rejects governor briefs whose output becomes an artifact/UI but lack the user's standing artifact instruction; `--fix` appends it. |
 | `test_brief_lint.py` | Unittest suite for brief_lint.py. |
-| `test_governor.py` | 72-test unittest suite for governor.py. |
+| `test_governor.py` | 151-test unittest suite for governor.py. |
+| `templates/governor-queue-artifact.md` | Governor Queue artifact definition: budget labels/bars, direct-build and lease rendering, numeric verification. |
 | `limits.yaml` | Template limits with tuning guidance. |
 | `DESIGN.md` | The full design and decision record, incl. the council-modifications addendum and the v0.2.0 status correction. |
 | `REPLAY.md` | The §11 validation procedure (optional validation since Oct 21, 2026; not an activation gate). |
@@ -1009,8 +1053,10 @@ per-job artifact dirs, shared caches only where safe.
 Any compile, build, test gate, OTA, flash, deploy, or remote SSH build
 command must record a governor slot before execution, even when the
 chat agent runs a single command directly instead of dispatching a
-sub-agent. Use `governor.py direct-build --title "..." --kind ota`
-(kind: compile/build/test/ota/flash/deploy/remote-ssh/other); it
+sub-agent. Use `governor.py direct-build --title "..." --kind ota --owner-chat-id <id> --owner-chat-name "<chat name>"`
+(kind: compile/build/test/ota/flash/deploy/remote-ssh/other; owner
+mandatory exactly as for enqueue — `--system-owner <name>` for
+janitor/refill maintenance); it
 enqueues, admits, and marks running in one call. Remote placement
 consumes `remote_build` only — never local build slots or local total
 workers (example capacity: 10 remote + 3 local concurrent). Local
@@ -1021,4 +1067,4 @@ but records the slot immediately after.
 
 
 
-Work distribution (v0.3.2): agent sessions are light/local, Light/Total capacity 25 with VM load guard. Remote build capacity 10 is only actual compile/test/OTA/flash/deploy/remote-SSH execution; local build 3. Light session: `governor.py remote-lease --id <item> --kind <kind>` before execution, `remote-release` after. Labels: Build remote x/10 | local y/3, Light a/25, Total b/25.
+Work distribution (v0.3.2, audited v0.3.4): agent sessions are light/local, Light/Total capacity 25 with VM load guard. Remote build capacity 10 is only actual compile/test/OTA/flash/deploy/remote-SSH execution; local build 3. Light session: `governor.py remote-lease --id <item> --kind <kind>` before execution, `remote-release` after. Labels: Build remote x/10 | local y/3, Light a/25, Total b/25. Artifact rendering: `templates/governor-queue-artifact.md`.

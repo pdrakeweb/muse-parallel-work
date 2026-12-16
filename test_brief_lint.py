@@ -79,6 +79,50 @@ class TestBriefLint(unittest.TestCase):
             self.assertEqual(bl.main([str(bad), "--fix", "--quiet"]), 0)
             self.assertEqual(bl.main([str(Path(d) / "nope.md")]), 2)
 
+    def test_owner_frontmatter_parsed_case_preserved(self):
+        text = ("---\nowner_chat_id: HA-Chat-9\n"
+                "owner-chat-name: Home Assistant\n---\nFix a bug.\n")
+        self.assertEqual(bl.parse_owner_metadata(text),
+                         {"owner_chat_id": "HA-Chat-9",
+                          "owner_chat_name": "Home Assistant"})
+        self.assertTrue(bl.lint_text(text, require_owner=True)[0])
+
+    def test_require_owner_rejects_missing_placeholder_and_conflict(self):
+        for text in ("Fix a bug.\n",
+                     "---\nowner_chat_id: <id>\n---\nFix a bug.\n",
+                     "---\nsystem_owner: refill\nowner_chat_id: c1\n"
+                     "---\nFix a bug.\n",
+                     "---\nsystem_owner: not a name!\n---\nFix a bug.\n"):
+            ok, reason = bl.lint_text(text, require_owner=True)
+            self.assertFalse(ok, text)
+            self.assertIn("owner", reason)
+        # Without --require-owner the artifact lint is unchanged.
+        self.assertTrue(bl.lint_text("Fix a bug.\n")[0])
+
+    def test_system_owner_frontmatter_passes_require_owner(self):
+        text = "---\nsystem_owner: janitor-refill\n---\nFix a bug.\n"
+        self.assertTrue(bl.lint_text(text, require_owner=True)[0])
+        ok, reason = bl.validate_owner_metadata(
+            bl.parse_owner_metadata(text))
+        self.assertTrue(ok)
+        self.assertIn("system:janitor-refill", reason)
+
+    def test_cli_require_owner_and_fix_never_invents_owner(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "brief.md"
+            p.write_text("Build a dashboard.\n", encoding="utf-8")
+            self.assertEqual(bl.main([str(p), "--require-owner",
+                                      "--quiet"]), 1)
+            # --fix appends the standing block but cannot invent an
+            # owner, so the brief still fails --require-owner.
+            self.assertEqual(bl.main([str(p), "--fix",
+                                      "--require-owner", "--quiet"]), 1)
+            self.assertIn("Standing instruction", p.read_text())
+            p.write_text("---\nowner_chat_name: Home Assistant\n---\n"
+                         + p.read_text(), encoding="utf-8")
+            self.assertEqual(bl.main([str(p), "--require-owner",
+                                      "--quiet"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

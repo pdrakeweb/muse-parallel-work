@@ -2198,3 +2198,180 @@ class TestWorkDistribution(TestRemoteBuild):
         admitted=self.admit(load1=1.0)["admitted"]
         self.assertEqual(len(admitted),24)
         self.assertIn("Light 25, Total 25",gov.status_text(self.store,now=T0,load1=1))
+
+
+class TestDispatchOwner(GovernorCase):
+    """Dec 16, 2026: enqueue/direct-build fail fast without a valid
+    dispatch owner instead of creating an item admission rejects."""
+
+    BRIEF = "# T\n\nDo the work, then report back with evidence.\n"
+
+    def raw_enqueue(self, title="ownerless work", **kw):
+        kw.setdefault("now", T0)
+        kw.setdefault("brief_text", self.BRIEF)
+        return gov.do_enqueue(self.store, title, **kw)
+
+    def test_enqueue_without_owner_fails_fast_and_creates_nothing(self):
+        with self.assertRaises(gov.GovernorError) as cm:
+            self.raw_enqueue()
+        self.assertIn("missing owner", str(cm.exception))
+        self.assertIn("--system-owner", str(cm.exception))
+        self.assertEqual(self.items(), {})
+        self.assertEqual(os.listdir(self.store.briefs_dir), [])
+
+    def test_placeholder_and_blank_owners_refused(self):
+        for kw in ({"owner_chat_id": "  "}, {"owner_chat_id": "<id>"},
+                   {"owner_chat_name": "unknown"},
+                   {"owner_chat_name": "system:"}):
+            with self.assertRaises(gov.GovernorError, msg=str(kw)):
+                self.raw_enqueue(**kw)
+        self.assertEqual(self.items(), {})
+
+    def test_chat_name_only_and_ha_id_plus_name(self):
+        out = self.raw_enqueue(owner_chat_name="Home Assistant")
+        item = self.items()[out["id"]]
+        self.assertEqual(item["owner_chat_name"], "Home Assistant")
+        self.assertIsNone(item["system_owner"])
+        out = self.raw_enqueue("ha work", owner_chat_id="ha-chat-1",
+                               owner_chat_name="Home Assistant")
+        item = self.items()[out["id"]]
+        self.assertEqual((item["owner_chat_id"], item["owner_chat_name"]),
+                         ("ha-chat-1", "Home Assistant"))
+        self.assertEqual(out["owner_chat_id"], "ha-chat-1")
+
+    def test_system_owner_stored_explicitly(self):
+        out = self.raw_enqueue(system_owner="janitor-refill")
+        item = self.items()[out["id"]]
+        self.assertEqual(item["system_owner"], "janitor-refill")
+        self.assertEqual(item["owner_chat_name"], "system:janitor-refill")
+        self.assertIsNone(item["owner_chat_id"])
+        self.assertIsNone(gov.sanity_check(self.store, item))
+        # system:<name> through the name field normalizes the same way.
+        out = self.raw_enqueue("refill work",
+                               owner_chat_name="system:refill")
+        self.assertEqual(self.items()[out["id"]]["system_owner"], "refill")
+
+    def test_system_owner_conflicts_and_shape(self):
+        for kw in ({"system_owner": "janitor", "owner_chat_id": "c1"},
+                   {"system_owner": "janitor",
+                    "owner_chat_name": "Main chat"},
+                   {"system_owner": "not a name!"},
+                   {"system_owner": "-leading-dash"}):
+            with self.assertRaises(gov.GovernorError, msg=str(kw)):
+                self.raw_enqueue(**kw)
+        self.assertEqual(self.items(), {})
+
+    def test_brief_frontmatter_owner_satisfies_enqueue(self):
+        brief = ("---\nowner_chat_id: ha-chat-9\n"
+                 "owner_chat_name: Home Assistant\n---\n" + self.BRIEF)
+        out = self.raw_enqueue(brief_text=brief)
+        item = self.items()[out["id"]]
+        self.assertEqual((item["owner_chat_id"], item["owner_chat_name"]),
+                         ("ha-chat-9", "Home Assistant"))
+        brief = "---\nsystem_owner: refill\n---\n" + self.BRIEF
+        out = self.raw_enqueue("refill brief", brief_text=brief)
+        self.assertEqual(self.items()[out["id"]]["system_owner"], "refill")
+
+    def test_flag_frontmatter_owner_mismatch_refused(self):
+        brief = "---\nowner_chat_id: ha-chat-9\n---\n" + self.BRIEF
+        with self.assertRaises(gov.GovernorError) as cm:
+            self.raw_enqueue(brief_text=brief, owner_chat_id="other-chat")
+        self.assertIn("disagrees", str(cm.exception))
+        self.assertEqual(self.items(), {})
+        # Agreement between flag and frontmatter is fine.
+        out = self.raw_enqueue(brief_text=brief, owner_chat_id="ha-chat-9")
+        self.assertIn(out["id"], self.items())
+
+    def test_fanout_children_inherit_owner(self):
+        out = self.raw_enqueue("bundle", system_owner="janitor", fanout=2)
+        for iid in [out["id"]] + out["children"]:
+            self.assertEqual(self.items()[iid]["system_owner"], "janitor")
+            self.assertEqual(self.items()[iid]["owner_chat_name"],
+                             "system:janitor")
+
+    def test_duplicate_key_without_owner_still_fails_fast(self):
+        self.raw_enqueue(owner_chat_id="c1", idempotency_key="k1")
+        with self.assertRaises(gov.GovernorError):
+            self.raw_enqueue(idempotency_key="k1")
+
+    def test_direct_build_requires_owner(self):
+        with self.assertRaises(gov.GovernorError) as cm:
+            gov.do_direct_build(self.store, "OTA", kind="ota", now=T0)
+        self.assertIn("missing owner", str(cm.exception))
+        self.assertEqual(self.items(), {})
+        out = gov.do_direct_build(self.store, "OTA", kind="ota",
+                                  owner_chat_name="Home Assistant",
+                                  now=T0, load1=0.1)
+        self.assertEqual(self.items()[out["id"]]["owner_chat_name"],
+                         "Home Assistant")
+        out = gov.do_direct_build(self.store, "janitor build",
+                                  system_owner="janitor", now=T0,
+                                  load1=0.1)
+        self.assertEqual(self.items()[out["id"]]["system_owner"], "janitor")
+
+    def test_admission_sanity_invalid_and_mismatched_owner(self):
+        iid = self.enqueue("legacy item")["id"]
+        item = self.items()[iid]
+        item["owner_chat_id"] = "unknown"
+        item["owner_chat_name"] = None
+        self.assertTrue(gov.sanity_check(self.store, item)
+                        .startswith("invalid owner"))
+        item["owner_chat_id"] = "real-chat"
+        brief_path = os.path.join(self.dir, item["brief"])
+        with open(brief_path, "w") as f:
+            f.write("---\nowner_chat_id: different-chat\n---\n"
+                    "# T\n\nBody line one.\nBody line two.\n")
+        self.assertTrue(gov.sanity_check(self.store, item)
+                        .startswith("owner mismatch"))
+
+    def test_set_owner_retrofits_live_item(self):
+        iid = self.enqueue("will lose owner")["id"]
+        item = self.items()[iid]
+        item["owner_chat_id"] = None
+        item["owner_chat_name"] = None
+        item["last_sanity_error"] = "missing owner"
+        item["no_progress_strikes"] = 3
+        out = gov.do_set_owner(self.store, iid, owner_chat_id="ha-1",
+                               owner_chat_name="Home Assistant", now=T0)
+        self.assertEqual(out["owner_chat_id"], "ha-1")
+        self.assertIsNone(item["last_sanity_error"])
+        self.assertEqual(item["no_progress_strikes"], 0)
+        self.assertIsNone(gov.sanity_check(self.store, item))
+        gov.do_close(self.store, iid, "done", now=T0 + 1)
+        with self.assertRaises(gov.GovernorError):
+            gov.do_set_owner(self.store, iid, system_owner="janitor",
+                             now=T0 + 2)
+        with self.assertRaises(gov.GovernorError):
+            gov.do_set_owner(self.store, "nope", system_owner="janitor")
+
+    def test_cli_owner_strictness(self):
+        gov_py = os.path.join(HERE, "governor.py")
+        brief = os.path.join(self.dir, "brief.md")
+        with open(brief, "w") as f:
+            f.write(self.BRIEF)
+
+        def run(*args):
+            return subprocess.run(
+                [sys.executable, gov_py, "--dir", self.dir] + list(args),
+                capture_output=True, text=True)
+
+        r = run("enqueue", "--title", "cli ownerless",
+                "--brief-file", brief)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("missing owner", r.stdout)
+        r = run("enqueue", "--title", "cli refill", "--brief-file", brief,
+                "--system-owner", "refill")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["system_owner"], "refill")
+        r = run("direct-build", "--title", "cli ota", "--kind", "ota")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("missing owner", r.stdout)
+        r = run("enqueue", "--title", "cli ha", "--brief-file", brief,
+                "--owner-chat-id", "ha-1",
+                "--owner-chat-name", "Home Assistant")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        iid = json.loads(r.stdout)["id"]
+        r = run("set-owner", "--id", iid, "--system-owner", "janitor")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["owner_chat_name"],
+                         "system:janitor")

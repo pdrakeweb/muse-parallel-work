@@ -3,7 +3,16 @@
 but lack the user's standing artifact instruction (AGENTS.md §2).
 
 Usage:
-  brief_lint.py BRIEF [BRIEF ...] [--fix] [--artifact | --no-artifact] [--quiet]
+  brief_lint.py BRIEF [BRIEF ...] [--fix] [--artifact | --no-artifact]
+                [--require-owner] [--quiet]
+
+Owner metadata (Dec 16, 2026): a brief may declare its dispatch owner in
+frontmatter — `owner_chat_id:`, `owner_chat_name:`, or `system_owner:`
+(e.g. `system_owner: janitor-refill`). governor.py enqueue accepts the
+owner from its flags OR this frontmatter and refuses the enqueue when
+neither supplies a valid owner, so an item can never be created ownerless
+and only fail later at admission. `--require-owner` makes this linter
+check the frontmatter owner standalone; `--fix` never invents an owner.
 
 How a brief is classified (first match wins):
   1. --artifact / --no-artifact flag.
@@ -116,7 +125,7 @@ def parse_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
             for raw in lines[1:i]:
                 if ":" in raw and not raw.lstrip().startswith("#"):
                     k, v = raw.split(":", 1)
-                    meta[k.strip().lower()] = v.strip().strip("'\"").lower()
+                    meta[k.strip().lower().replace("-", "_")] = v.strip().strip("'\"")
             return meta, "".join(lines[i + 1:])
     return {}, text  # unterminated frontmatter: treat whole thing as body
 
@@ -126,7 +135,7 @@ def classify(text: str, force: Optional[bool] = None) -> Tuple[bool, str]:
     if force is not None:
         return force, "forced by flag"
     meta, body = parse_frontmatter(text)
-    otype = meta.get("output_type") or meta.get("output")
+    otype = (meta.get("output_type") or meta.get("output") or "").lower() or None
     if otype:
         if otype in ARTIFACT_TYPES:
             return True, f"output_type: {otype}"
@@ -137,6 +146,61 @@ def classify(text: str, force: Optional[bool] = None) -> Tuple[bool, str]:
     return False, "no artifact signals"
 
 
+# ---------- dispatch-owner metadata (Dec 16, 2026) ----------
+# Mirrors governor.py resolve_owner: keep the placeholder set and the
+# system-owner shape in sync. A system owner is for work no chat owns
+# (janitor/refill maintenance); work whose result routes to a chat —
+# including Home Assistant side-chat work — carries that chat's
+# owner_chat_id / owner_chat_name instead.
+OWNER_KEYS = ("owner_chat_id", "owner_chat_name", "system_owner")
+PLACEHOLDER_OWNERS = {
+    "", "?", "-", "unknown", "none", "null", "nil", "tbd", "n/a", "na",
+    "<id>", "<chat-id>", "<chat_id>", "<owner>", "<owner-chat-id>",
+    "chat-id", "chat_id", "system", "system:",
+}
+SYSTEM_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def parse_owner_metadata(text: str) -> Dict[str, str]:
+    """Owner declared in brief frontmatter, {} when none is declared."""
+    meta, _ = parse_frontmatter(text)
+    return {k: meta[k].strip() for k in OWNER_KEYS
+            if meta.get(k) and meta[k].strip()}
+
+
+def validate_owner_metadata(meta: Dict[str, str]) -> Tuple[bool, str]:
+    """(ok, reason) for a frontmatter owner dict from
+    parse_owner_metadata. Empty dict is not ok: no owner declared."""
+    if not meta:
+        return False, ("no dispatch owner in brief frontmatter "
+                       "(add owner_chat_id:/owner_chat_name:, or "
+                       "system_owner: for janitor/refill work)")
+    system = (meta.get("system_owner") or "").strip().lower()
+    name = (meta.get("owner_chat_name") or "").strip()
+    if name.lower().startswith("system:"):
+        system = system or name.split(":", 1)[1].strip().lower()
+        name = ""
+    chat_id = (meta.get("owner_chat_id") or "").strip()
+    if chat_id.lower().startswith("system:"):
+        system = system or chat_id.split(":", 1)[1].strip().lower()
+        chat_id = ""
+    for label, value in (("owner_chat_id", chat_id),
+                         ("owner_chat_name", name)):
+        if value and value.lower() in PLACEHOLDER_OWNERS:
+            return False, f"{label} is a placeholder ({value!r}), not an owner"
+    if system:
+        if chat_id or name:
+            return False, ("system_owner cannot combine with "
+                           "owner_chat_id/owner_chat_name")
+        if not SYSTEM_OWNER_RE.match(system):
+            return False, (f"system_owner {system!r} must match "
+                           "[a-z0-9][a-z0-9._-]* (e.g. janitor, refill)")
+        return True, f"owner system:{system}"
+    if chat_id or name:
+        return True, f"owner {name or chat_id}"
+    return False, "no dispatch owner in brief frontmatter"
+
+
 def has_standing_line(text: str) -> bool:
     return _normalize(STANDING_LINE) in _normalize(text)
 
@@ -145,7 +209,12 @@ def has_chart_line(text: str) -> bool:
     return _normalize(CHART_VERIFY_LINE) in _normalize(text)
 
 
-def lint_text(text: str, force: Optional[bool] = None) -> Tuple[bool, str]:
+def lint_text(text: str, force: Optional[bool] = None,
+              require_owner: bool = False) -> Tuple[bool, str]:
+    if require_owner:
+        ok, reason = validate_owner_metadata(parse_owner_metadata(text))
+        if not ok:
+            return False, reason
     in_scope, why = classify(text, force)
     if not in_scope:
         return True, f"out of scope ({why})"
@@ -156,9 +225,10 @@ def lint_text(text: str, force: Optional[bool] = None) -> Tuple[bool, str]:
     return True, f"ok ({why})"
 
 
-def lint_file(path, force: Optional[bool] = None) -> Tuple[bool, str]:
+def lint_file(path, force: Optional[bool] = None,
+              require_owner: bool = False) -> Tuple[bool, str]:
     text = Path(path).read_text(encoding="utf-8")
-    return lint_text(text, force)
+    return lint_text(text, force, require_owner=require_owner)
 
 
 def fix_file(path, force: Optional[bool] = None) -> bool:
@@ -191,6 +261,10 @@ def main(argv=None) -> int:
                    help="treat brief(s) as in scope regardless of content")
     g.add_argument("--no-artifact", dest="force", action="store_const", const=False,
                    help="treat brief(s) as out of scope")
+    ap.add_argument("--require-owner", action="store_true",
+                    help="also require a valid dispatch owner in brief "
+                         "frontmatter (owner_chat_id/owner_chat_name/"
+                         "system_owner); --fix never invents one")
     ap.add_argument("--quiet", action="store_true", help="print failures only")
     args = ap.parse_args(argv)
 
@@ -199,8 +273,10 @@ def main(argv=None) -> int:
         try:
             if args.fix and fix_file(b, args.force):
                 print(f"FIXED  {b}: standing block appended")
-                continue
-            ok, reason = lint_file(b, args.force)
+                if not args.require_owner:
+                    continue
+            ok, reason = lint_file(b, args.force,
+                                   require_owner=args.require_owner)
         except OSError as e:
             print(f"ERROR  {b}: {e}", file=sys.stderr)
             return 2

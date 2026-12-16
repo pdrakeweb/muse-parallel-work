@@ -115,6 +115,21 @@ never requeued or re-admitted. A worker starting resets the strike
 count, and a fresh checkpoint protects a running item exactly as
 before. When a bundle parent reaches a terminal state, its
 never-started children close with it instead of orphaning.
+
+Dispatch-owner strictness (Pete, Dec 16, 2026): an item must never be
+created ownerless and only fail the admission sanity check later.
+`enqueue` and `direct-build` resolve the owner BEFORE any queue or
+brief write and refuse when none is valid: `--owner-chat-id` and/or
+`--owner-chat-name` for work a chat owns (Home Assistant side-chat work
+carries that chat's id and name), or `--system-owner <name>` (stored as
+`system_owner: <name>` plus `owner_chat_name: system:<name>`) for
+janitor/refill maintenance no chat owns. The brief's frontmatter may
+declare the same fields (`owner_chat_id:` / `owner_chat_name:` /
+`system_owner:`) instead of flags; flag/frontmatter disagreement is
+refused. Placeholder owners ("unknown", "<id>", ...) are refused.
+Admission sanity keeps checking (legacy/corrupt items) and also flags a
+brief-frontmatter owner that disagrees with the item; `set-owner`
+retrofits an owner onto a live legacy item.
 """
 import argparse
 import json
@@ -131,8 +146,10 @@ from datetime import datetime
 # Fail-closed: if the module is missing, no enqueue proceeds unlinted.
 try:
     from brief_lint import lint_text as _brief_lint_text
+    from brief_lint import parse_owner_metadata as _brief_owner_metadata
 except ImportError:
     _brief_lint_text = None
+    _brief_owner_metadata = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CLASS_RANK = {"P1": 1, "P2": 2, "P3": 3, "P4": 4}
@@ -156,6 +173,98 @@ class GovernorError(Exception):
 
 class LockBusy(GovernorError):
     pass
+
+
+# ---------- dispatch owner (Dec 16, 2026; see module docstring) ----------
+# Keep in sync with brief_lint.PLACEHOLDER_OWNERS / SYSTEM_OWNER_RE.
+PLACEHOLDER_OWNERS = {
+    "", "?", "-", "unknown", "none", "null", "nil", "tbd", "n/a", "na",
+    "<id>", "<chat-id>", "<chat_id>", "<owner>", "<owner-chat-id>",
+    "chat-id", "chat_id", "system", "system:",
+}
+SYSTEM_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+OWNER_REMEDIATION = (
+    "pass --owner-chat-id <chat id> and/or --owner-chat-name <chat name> "
+    "for work a chat owns (e.g. Home Assistant work carries the HA "
+    "chat's id and name), --system-owner <name> for janitor/refill "
+    "maintenance no chat owns, or declare owner_chat_id:/"
+    "owner_chat_name:/system_owner: in the brief frontmatter")
+
+
+def resolve_owner(owner_chat_id=None, owner_chat_name=None,
+                  system_owner=None, brief_meta=None):
+    """Resolve + validate a dispatch owner from flags and/or brief
+    frontmatter. Returns {owner_chat_id, owner_chat_name,
+    system_owner} (system owners also get owner_chat_name
+    "system:<name>" so every existing owner display/sanity path sees
+    them). Raises GovernorError — before any write — when the owner is
+    missing, a placeholder, malformed, or flag/frontmatter disagree."""
+    brief_meta = brief_meta or {}
+    merged = {}
+    for field, flag in (("owner_chat_id", owner_chat_id),
+                        ("owner_chat_name", owner_chat_name),
+                        ("system_owner", system_owner)):
+        vals = []
+        for src, value in (("flag", flag),
+                           ("brief frontmatter", brief_meta.get(field))):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise GovernorError(
+                    "invalid owner: %s (%s) must be a string"
+                    % (field, src))
+            if value.strip():
+                vals.append((src, value.strip()))
+        if len(vals) == 2 and vals[0][1] != vals[1][1] and not (
+                field == "system_owner"
+                and vals[0][1].lower() == vals[1][1].lower()):
+            raise GovernorError(
+                "invalid owner: %s flag %r disagrees with brief "
+                "frontmatter %r — fix one so the item has a single owner"
+                % (field, vals[0][1], vals[1][1]))
+        merged[field] = vals[0][1] if vals else None
+    chat_id = merged["owner_chat_id"]
+    chat_name = merged["owner_chat_name"]
+    system = (merged["system_owner"] or "").lower() or None
+    # "system:<name>" supplied through either chat field normalizes to
+    # a system owner instead of masquerading as a chat.
+    for field in ("owner_chat_id", "owner_chat_name"):
+        value = merged[field]
+        if value and value.lower().startswith("system:"):
+            named = value.split(":", 1)[1].strip().lower()
+            if system and named and system != named:
+                raise GovernorError(
+                    "invalid owner: system owner %r disagrees with %s %r"
+                    % (system, field, value))
+            system = system or named or None
+            merged[field] = None
+    chat_id, chat_name = merged["owner_chat_id"], merged["owner_chat_name"]
+    for field, value in (("owner_chat_id", chat_id),
+                         ("owner_chat_name", chat_name)):
+        if value and value.lower() in PLACEHOLDER_OWNERS:
+            raise GovernorError(
+                "invalid owner: %s %r is a placeholder, not an owner — %s"
+                % (field, value, OWNER_REMEDIATION))
+    if system:
+        if chat_id or chat_name:
+            raise GovernorError(
+                "invalid owner: --system-owner cannot combine with "
+                "--owner-chat-id/--owner-chat-name; pick the chat that "
+                "owns the result, or the system owner when no chat does")
+        if not SYSTEM_OWNER_RE.match(system):
+            raise GovernorError(
+                "invalid owner: system owner %r must match "
+                "[a-z0-9][a-z0-9._-]* (e.g. janitor, refill, "
+                "janitor-refill)" % system)
+        return {"owner_chat_id": None,
+                "owner_chat_name": "system:" + system,
+                "system_owner": system}
+    if not chat_id and not chat_name:
+        raise GovernorError(
+            "missing owner: enqueue requires a dispatch owner — %s"
+            % OWNER_REMEDIATION)
+    return {"owner_chat_id": chat_id, "owner_chat_name": chat_name,
+            "system_owner": None}
 
 
 # ---------- limits (tiny parser for the flat two-level limits.yaml) ----------
@@ -954,8 +1063,15 @@ def sanity_check(store, item):
     do_admit). The placeholder test keys on the exact marker text the
     old silent default wrote, so pre-fix placeholder briefs already on
     disk are caught as well as anything flagged at enqueue."""
-    if not (item.get("owner_chat_id") or item.get("owner_chat_name")):
-        return "missing owner"
+    try:
+        resolve_owner(item.get("owner_chat_id"),
+                      item.get("owner_chat_name"),
+                      item.get("system_owner"))
+    except GovernorError as e:
+        # Absent owner keeps the historical reason string; a present
+        # but placeholder/malformed/conflicting owner is named invalid.
+        return ("missing owner" if str(e).startswith("missing owner")
+                else "invalid owner: %s" % e)
     brief_rel = item.get("brief")
     if not brief_rel:
         return "missing brief reference"
@@ -968,6 +1084,15 @@ def sanity_check(store, item):
         return "brief missing or unreadable"
     if PLACEHOLDER_MARKER in text or item.get("brief_placeholder"):
         return "placeholder brief"
+    if _brief_owner_metadata is not None:
+        meta = _brief_owner_metadata(text)
+        if meta:
+            try:
+                resolve_owner(item.get("owner_chat_id"),
+                              item.get("owner_chat_name"),
+                              item.get("system_owner"), brief_meta=meta)
+            except GovernorError as e:
+                return "owner mismatch: %s" % e
     min_bytes = int(lim(store.limits, "circuit_breaker",
                         "min_brief_bytes", 32))
     if len(text.encode("utf-8")) < min_bytes:
@@ -1346,7 +1471,8 @@ def _with_constrained_fix(text, limits):
 
 
 def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
-               owner_chat_name=None, brief_text=None, brief_file=None,
+               owner_chat_name=None, system_owner=None, brief_text=None,
+               brief_file=None,
                resume_pointer=None, depends_on=None, idempotency_key=None,
                tracker_ref=None, constrained=False, urgent=None,
                placement_policy=None, remote_host=None,
@@ -1381,6 +1507,29 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
             raise GovernorError(
                 "constrained-fix fast path is disabled in limits.yaml "
                 "(constrained_fix.enabled)")
+    # Dispatch-owner strictness (Dec 16, 2026): resolve the owner from
+    # flags and/or brief frontmatter BEFORE the lock, any brief write,
+    # or the idempotency shortcut — an ownerless enqueue fails fast
+    # here instead of creating an item admission later rejects as
+    # "missing owner". Reservation children inherit the parent's
+    # already-resolved owner and skip re-resolution.
+    resolved_brief_text = brief_text
+    if _bundle is None and not _reservation:
+        if resolved_brief_text is None and brief_file:
+            try:
+                with open(brief_file) as f:
+                    resolved_brief_text = f.read()
+            except OSError as e:
+                raise GovernorError("brief file unreadable: %s (%s)"
+                                    % (brief_file, e))
+        meta = {}
+        if resolved_brief_text and _brief_owner_metadata is not None:
+            meta = _brief_owner_metadata(resolved_brief_text)
+        owner = resolve_owner(owner_chat_id, owner_chat_name,
+                              system_owner, brief_meta=meta)
+        owner_chat_id = owner["owner_chat_id"]
+        owner_chat_name = owner["owner_chat_name"]
+        system_owner = owner["system_owner"]
     if _bundle is None and brief_text is None and brief_file is None \
             and not allow_no_brief:
         # Oct 24, 2026: a briefless enqueue used to write the
@@ -1404,12 +1553,17 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
                 if (it.get("idempotency_key") == idempotency_key
                         and it["state"] in ("queued", "admitted", "running")):
                     pos = queue_position(store, it["id"], now)
-                    return {"id": it["id"], "position": pos, "duplicate": True}
+                    return {"id": it["id"], "position": pos,
+                            "duplicate": True,
+                            "owner_chat_id": it.get("owner_chat_id"),
+                            "owner_chat_name": it.get("owner_chat_name"),
+                            "system_owner": it.get("system_owner")}
         if fanout and int(fanout) > 1 and _bundle is None:
             parent = do_enqueue(
                 store, title, cls=cls, resource="light",
                 owner_chat_id=owner_chat_id, owner_chat_name=owner_chat_name,
-                brief_text=brief_text, brief_file=brief_file,
+                system_owner=system_owner,
+                brief_text=resolved_brief_text, brief_file=None,
                 resume_pointer=resume_pointer, depends_on=depends_on,
                 idempotency_key=idempotency_key, fanout=int(fanout), now=now,
                 placement_policy=placement_policy, remote_host=remote_host,
@@ -1433,6 +1587,7 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
                     store, "%s (child %d of %d)" % (title, i + 1, int(fanout)),
                     cls=cls, resource=resource, owner_chat_id=owner_chat_id,
                     owner_chat_name=owner_chat_name,
+                    system_owner=system_owner,
                     resume_pointer=resume_pointer, depends_on=depends_on,
                     placement_policy=placement_policy, remote_host=remote_host,
                     now=now, _bundle=parent["id"], _bundle_index=i,
@@ -1440,6 +1595,9 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
                 children.append(child["id"])
             return {"id": parent["id"], "bundle": parent["id"],
                     "children": children,
+                    "owner_chat_id": owner_chat_id,
+                    "owner_chat_name": owner_chat_name,
+                    "system_owner": system_owner,
                     "position": queue_position(store, parent["id"], now)}
         ident = _new_id(title, now, items)
         brief_placeholder = False
@@ -1449,10 +1607,7 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
             brief_rel = _parent_brief
         else:
             brief_path = os.path.join(store.briefs_dir, ident + ".md")
-            text = brief_text
-            if text is None and brief_file:
-                with open(brief_file) as f:
-                    text = f.read()
+            text = resolved_brief_text
             if text is None:
                 # Reachable only via the explicit --allow-no-brief
                 # opt-in (the top-of-function check refuses the
@@ -1488,6 +1643,7 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
         item = {
             "id": ident, "title": title, "class": cls, "resource": resource,
             "owner_chat_id": owner_chat_id, "owner_chat_name": owner_chat_name,
+            "system_owner": system_owner,
             "brief": brief_rel,
             "resume_pointer": resume_pointer,
             "depends_on": list(depends_on or []),
@@ -1522,7 +1678,43 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
         _emit(store, "enqueue", item, now)
         store.state["updated_at"] = now_iso(now)
         store.save_state()
-        return {"id": ident, "position": queue_position(store, ident, now)}
+        return {"id": ident, "position": queue_position(store, ident, now),
+                "owner_chat_id": owner_chat_id,
+                "owner_chat_name": owner_chat_name,
+                "system_owner": system_owner}
+    finally:
+        store.release_lock()
+
+
+def do_set_owner(store, item_id, owner_chat_id=None, owner_chat_name=None,
+                 system_owner=None, now=None):
+    """Retrofit a dispatch owner onto a live item (Dec 16, 2026) — the
+    recovery path for a legacy/corrupt item admission sanity-checks as
+    missing/invalid owner, mirroring set-tracker-ref. Terminal items
+    are refused. Owner-caused sanity strikes reset; other strikes stay."""
+    owner = resolve_owner(owner_chat_id, owner_chat_name, system_owner)
+    now = time.time() if now is None else now
+    store.acquire_lock()
+    try:
+        it = store.state["items"].get(item_id)
+        if it is None:
+            raise GovernorError("unknown item %s" % item_id)
+        if it["state"] in TERMINAL:
+            raise GovernorError(
+                "item %s is %s; set-owner is only for live items"
+                % (item_id, it["state"]))
+        it["owner_chat_id"] = owner["owner_chat_id"]
+        it["owner_chat_name"] = owner["owner_chat_name"]
+        it["system_owner"] = owner["system_owner"]
+        err = it.get("last_sanity_error") or ""
+        if err.startswith(("missing owner", "invalid owner",
+                           "owner mismatch")):
+            it["last_sanity_error"] = None
+            it["no_progress_strikes"] = 0
+        _emit(store, "set_owner", it, now, dict(owner))
+        store.state["updated_at"] = now_iso(now)
+        store.save_state()
+        return {"id": item_id, **owner}
     finally:
         store.release_lock()
 
@@ -2093,6 +2285,7 @@ def do_remote_heartbeat(store, item_id, state=None, now=None):
 DIRECT_BUILD_KINDS = ("compile", "build", "test", "ota", "flash", "deploy", "remote-ssh", "other")
 
 def do_direct_build(store, title, kind="build", cls="P2", owner_chat_id=None,
+                    owner_chat_name=None, system_owner=None,
                     brief_file=None, brief_text=None, worker=None,
                     placement_policy=None, snapshot=None, now=None, load1=None):
     """Record a chat-agent-direct build/OTA/flash/deploy command.
@@ -2106,10 +2299,18 @@ def do_direct_build(store, title, kind="build", cls="P2", owner_chat_id=None,
     if kind not in DIRECT_BUILD_KINDS:
         raise GovernorError("direct kind must be one of: %s" % ", ".join(DIRECT_BUILD_KINDS))
     now = time.time() if now is None else now
-    text = brief_text or ("# %s\n\nDirect %s command recorded under governor. "
-                          "Heartbeat while running; close done/fail at end.\n" % (title, kind))
+    # A supplied brief file is the brief (its frontmatter may carry the
+    # owner); only synthesize the stub brief when none was supplied.
+    # Owner strictness is do_enqueue's: no owner, no slot record.
+    text = brief_text
+    if text is None and not brief_file:
+        text = ("# %s\n\nDirect %s command recorded under governor. "
+                "Heartbeat while running; close done/fail at end.\n"
+                % (title, kind))
     enq = do_enqueue(store, title, cls=cls, resource="build",
-                     owner_chat_id=owner_chat_id, brief_file=brief_file,
+                     owner_chat_id=owner_chat_id,
+                     owner_chat_name=owner_chat_name,
+                     system_owner=system_owner, brief_file=brief_file,
                      brief_text=text, placement_policy=placement_policy, now=now)
     item_id = enq["id"]
     store.acquire_lock()
@@ -2333,8 +2534,18 @@ def main(argv=None):
     p.add_argument("--title", required=True)
     p.add_argument("--class", dest="cls", default="P3", choices=["P2", "P3", "P4"])
     p.add_argument("--resource", default="auto", choices=["build", "light", "auto"], help="auto: agent session light/local; build only actual execution")
-    p.add_argument("--owner-chat-id")
-    p.add_argument("--owner-chat-name")
+    p.add_argument("--owner-chat-id",
+                   help="dispatch owner chat id (required unless "
+                        "--owner-chat-name, --system-owner, or brief "
+                        "frontmatter supplies the owner)")
+    p.add_argument("--owner-chat-name",
+                   help="dispatch owner chat name, e.g. the Home "
+                        "Assistant chat for HA work")
+    p.add_argument("--system-owner",
+                   help="explicit system owner for janitor/refill "
+                        "maintenance no chat owns (stored as "
+                        "system_owner + owner_chat_name system:<name>); "
+                        "cannot combine with owner-chat flags")
     p.add_argument("--brief-text")
     p.add_argument("--brief-file")
     p.add_argument("--resume-pointer")
@@ -2460,6 +2671,14 @@ def main(argv=None):
                    help="Work Tracker entry id to link to an existing "
                         "queued/admitted/running item")
 
+    p = sub.add_parser("set-owner",
+                       help="retrofit a dispatch owner onto a live "
+                            "queued/admitted/running item")
+    p.add_argument("--id", required=True)
+    p.add_argument("--owner-chat-id")
+    p.add_argument("--owner-chat-name")
+    p.add_argument("--system-owner")
+
     p = sub.add_parser("done")
     p.add_argument("--id", required=True)
 
@@ -2471,7 +2690,13 @@ def main(argv=None):
     p.add_argument("--title", required=True)
     p.add_argument("--kind", default="build", choices=list(DIRECT_BUILD_KINDS))
     p.add_argument("--class", dest="cls", default="P2", choices=["P2", "P3", "P4"])
-    p.add_argument("--owner-chat-id")
+    p.add_argument("--owner-chat-id",
+                   help="dispatch owner chat id (required unless "
+                        "--owner-chat-name/--system-owner/brief "
+                        "frontmatter supplies the owner)")
+    p.add_argument("--owner-chat-name")
+    p.add_argument("--system-owner",
+                   help="explicit system owner, e.g. janitor")
     p.add_argument("--brief-file")
     p.add_argument("--brief-text")
     p.add_argument("--worker", default="direct:chat")
@@ -2502,6 +2727,7 @@ def main(argv=None):
                              resource=args.resource,
                              owner_chat_id=args.owner_chat_id,
                              owner_chat_name=args.owner_chat_name,
+                             system_owner=args.system_owner,
                              brief_text=args.brief_text,
                              brief_file=args.brief_file,
                              resume_pointer=args.resume_pointer,
@@ -2595,6 +2821,11 @@ def main(argv=None):
         elif args.cmd == "set-tracker-ref":
             print(json.dumps(do_set_tracker_ref(store, args.id,
                                                 args.tracker_ref)))
+        elif args.cmd == "set-owner":
+            print(json.dumps(do_set_owner(
+                store, args.id, owner_chat_id=args.owner_chat_id,
+                owner_chat_name=args.owner_chat_name,
+                system_owner=args.system_owner)))
         elif args.cmd == "done":
             print(json.dumps(do_close(store, args.id, "done")))
         elif args.cmd == "fail":
@@ -2603,7 +2834,9 @@ def main(argv=None):
         elif args.cmd == "direct-build":
             print(json.dumps(do_direct_build(
                 store, args.title, kind=args.kind, cls=args.cls,
-                owner_chat_id=args.owner_chat_id, brief_file=args.brief_file,
+                owner_chat_id=args.owner_chat_id,
+                owner_chat_name=args.owner_chat_name,
+                system_owner=args.system_owner, brief_file=args.brief_file,
                 brief_text=args.brief_text, worker=args.worker,
                 placement_policy=args.placement_policy,
                 snapshot=_load_snapshot(args.snapshot))))

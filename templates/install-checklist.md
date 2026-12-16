@@ -22,12 +22,15 @@
 - [ ] Copy this skill folder into the skills directory.
 - [ ] Create `{{GOVERNOR_DIR}}` and copy into it: `governor.py`,
       `test_governor.py`, `limits.yaml`, `DESIGN.md`, `REPLAY.md`.
-- [ ] Tune `limits.yaml` from the measurements (build slots = the smaller
-      of cores−1 and the RAM envelope; light slots from spare RAM; total =
-      build + light as the starting point; breaker ≈ 2.5x vCPUs). The
-      shipped numbers are the reference host's, not defaults to copy.
+- [ ] Tune `limits.yaml` from the measurements. Sessions and build
+      execution are priced separately: light/total from session cost and
+      spare RAM (reference 25/25 with load guard 12 / breaker 15);
+      local build slots = the smaller of cores−1 and the RAM envelope
+      (reference 3); remote_build capacity from the build host
+      (reference 10). The shipped numbers are the reference deployment's,
+      not defaults to copy.
 - [ ] Verify: `cd {{GOVERNOR_DIR}} && python3 -m unittest test_governor`
-      (72 tests) and `python3 governor.py status`.
+      (151 tests) and `python3 governor.py status`.
 - [ ] Fill in `AGENTS-TEMPLATE.md` and paste it into the AGENTS.md the
       runtime loads. Operate chat dispatch under the interim cap +
       governor procedure from this point on; the cap stays in force for

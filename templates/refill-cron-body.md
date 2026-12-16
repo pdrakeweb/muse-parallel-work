@@ -65,6 +65,9 @@ STEP 4 — Enqueue executable items (at most 5 per run):
 - Also skip any item whose disposition in refill-state.json is already enqueued.
 - For each item: write a self-contained brief to `{{GOVERNOR_DIR}}/briefs/refill-<item-slug>.md` (outcome, scope, source tracker reference, completion check, constraints from the detail docs), then run:
   `python3 {{GOVERNOR_DIR}}/governor.py enqueue --title "<item title>" --class P3 --resource <build if the work compiles or test-gates code, else light> --owner-chat-id {{MAIN_CHAT_ID}} --owner-chat-name "governor-queue-refill" --brief-file <brief path> --idempotency-key <item key>`
+  Owner is mandatory: refill work reports to the main chat, so it carries
+  that chat's id/name as above — never enqueue ownerless (enqueue now
+  refuses). `--system-owner refill` is only for maintenance no chat owns.
   Use --class P2 instead of P3 only when the tracker marks the item urgent or a deadline falls within 48 hours.
 - Record each enqueue in refill-state.json with the governor item id returned.
 
