@@ -33,6 +33,62 @@ exactly like a live sighting. A linked entry that contains the marker
 but yields no valid bound checkpoint is reported as malformed
 (`checkpoint_malformed` in `janitor-snapshot` diagnostics) instead of
 failing silently.
+
+Janitor v2 (JANITOR-V2-DESIGN.md, Oct 22, 2026): one daily janitor run
+stays alive all day, supervised by a 10-minute watchdog cron. The
+janitor agent records its intent (run id, one-line state, hold flag,
+worker count, run expiry, last scan) in janitor-heartbeat-state.json
+via `heartbeat-write` on every turn; a shell refresher loops
+`heartbeat-beat` every ~60s, which re-publishes that state as
+janitor-heartbeat.json only while this run still owns the janitor
+lease and its budget has not expired. The watchdog reads the heartbeat
+with `heartbeat-read` (stale after 900s), and coordinates replacements
+through the single-janitor lease (`janitor-lease`) and the takeover
+record (`janitor-takeover`, 30-minute guard). All four files live in
+the governor directory and are written atomically.
+
+Urgent work (Pete, Oct 23, 2026): `enqueue --urgent <category>` marks
+an item urgent in one of the four qualifying categories in
+URGENT_CATEGORIES (fixes for broken builds, work the user specifies
+as urgent or immediate, security-related work, work a human is
+impacted by or waiting on). Urgent items admit against a dedicated
+urgent slot pool (budgets.urgent_slots in limits.yaml), independent
+of the build/light/total caps and the load circuit breaker, and
+resolve before non-urgent items in every pass. Non-urgent items
+never consume urgent slots; instead, urgent occupancy limits new
+build admissions (capacity = build slots minus active urgent items,
+grandfathering builds already running) and never limits light
+admissions. Admissions still stop under the governor HOLD, urgent
+items included: the HOLD check lives in the janitor/chat procedure,
+not in do_admit, and this category grants no exemption from it.
+State stays backward-compatible: items enqueued before the category
+existed simply have no `urgent` field and are never urgent.
+
+Circuit breaker, sanity check, and bundle reservations (Pete,
+Oct 24, 2026 — the health-folder bundle incident): a `--fanout N`
+enqueue creates ONE executable parent (the coordinator's item,
+carrying the real brief) plus N bundle children that are pure slot
+reservations: they are marked `reservation: True` / `executable:
+False`, share the parent's brief file by reference (no brief file of
+their own is ever written), are never admission candidates, and count
+against the slot budgets exactly while their parent is admitted or
+running. An enqueue with no brief at all is refused unless the caller
+passes the explicit `--allow-no-brief` opt-in, which marks the item
+`brief_placeholder` instead of silently writing the old
+"(brief not supplied at enqueue)" placeholder as if it were a brief.
+Before admission, do_admit sanity-checks every queued candidate
+(brief exists / readable / not placeholder / minimally substantive,
+owner present); a failure is recorded on the item
+(`last_sanity_error`), reported in the admit result, and counts as a
+no-progress strike. An item whose `no_progress_strikes` reaches
+`circuit_breaker.no_progress_threshold` in limits.yaml (default 5) —
+through sanity failures, stale admitted reservations that never
+started, or repeated worker failures — is failed exactly once with a
+`circuit_breaker` event and a `last_error` naming the cause, and is
+never requeued or re-admitted. A worker starting resets the strike
+count, and a fresh checkpoint protects a running item exactly as
+before. When a bundle parent reaches a terminal state, its
+never-started children close with it instead of orphaning.
 """
 import argparse
 import json
@@ -45,9 +101,27 @@ import time
 import uuid
 from datetime import datetime
 
+# Brief lint (Nov 26, 2026): brief_lint.py lives beside this file.
+# Fail-closed: if the module is missing, no enqueue proceeds unlinted.
+try:
+    from brief_lint import lint_text as _brief_lint_text
+except ImportError:
+    _brief_lint_text = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CLASS_RANK = {"P1": 1, "P2": 2, "P3": 3, "P4": 4}
 TERMINAL = ("done", "failed", "cancelled")
+# Urgent work (Pete, Oct 23 2026): the only qualifying categories for
+# the urgent slot pool. The dispatcher records one on the item at
+# enqueue; anything else is never urgent. See DESIGN.md (urgent-work
+# addendum).
+URGENT_CATEGORIES = ("broken-build", "user-urgent", "security",
+                     "human-waiting")
+# SSH remote build slots (Pete, Dec 16, 2026): build placement is
+# tiered by policy. remote_build is a separate budget from local
+# build slots; Prometheus capacity is 10 in limits.yaml.
+PLACEMENT_POLICIES = ("remote_first", "local_first", "remote_only",
+                      "local_only")
 
 
 class GovernorError(Exception):
@@ -132,6 +206,11 @@ class Store:
         self.state_path = os.path.join(self.dir, "state.json")
         self.prev_path = os.path.join(self.dir, "state.prev.json")
         self.metrics_path = os.path.join(self.dir, "metrics.jsonl")
+        self.heartbeat_path = os.path.join(self.dir, "janitor-heartbeat.json")
+        self.heartbeat_state_path = os.path.join(
+            self.dir, "janitor-heartbeat-state.json")
+        self.lease_path = os.path.join(self.dir, "janitor-lease.json")
+        self.takeover_path = os.path.join(self.dir, "janitor-takeover.json")
         self.briefs_dir = os.path.join(self.dir, "briefs")
         self.lock_dir = os.path.join(self.dir, "lock")
         self.limits = load_limits(self.limits_path)
@@ -318,20 +397,172 @@ def deps_done(item, items):
     return True
 
 
-def usage(items, snapshot, limits):
+def resolution_order(items_list, now, limits):
+    """The order an admission pass resolves queued items in, and the
+    order status/queue_position display them in: the urgent lane
+    first (Pete, Oct 23 2026 — urgent admissions resolve before
+    non-urgent ones in a mixed pass), each lane internally in
+    promotion order."""
+    urgent = sorted((it for it in items_list if is_urgent(it)),
+                    key=lambda it: promotion_key(it, now, limits))
+    normal = sorted((it for it in items_list if not is_urgent(it)),
+                    key=lambda it: promotion_key(it, now, limits))
+    return urgent + normal
+
+
+def is_urgent(item):
+    """An item is urgent only when it carries one of the qualifying
+    categories recorded at enqueue. Items enqueued before the urgent
+    category existed have no `urgent` field and are never urgent."""
+    return item.get("urgent") in URGENT_CATEGORIES
+
+
+def remote_config(limits):
+    cfg = dict(limits.get("remote_build", {}) or {})
+    cfg.setdefault("capacity", 0)
+    cfg.setdefault("placement_policy", "remote_first")
+    cfg.setdefault("host_name", "prometheus")
+    cfg.setdefault("available", False)
+    cfg.setdefault("stale_minutes", 15)
+    return cfg
+
+
+def effective_placement_policy(store, item=None):
+    if item and item.get("placement_policy") in PLACEMENT_POLICIES:
+        return item["placement_policy"]
+    settings = store.state.get("settings", {}) or {}
+    if settings.get("placement_policy") in PLACEMENT_POLICIES:
+        return settings["placement_policy"]
+    pol = remote_config(store.limits).get("placement_policy")
+    return pol if pol in PLACEMENT_POLICIES else "remote_first"
+
+
+def remote_available(snapshot, limits):
+    cfg = remote_config(limits)
+    snap = (snapshot or {}).get("remote_build") or {}
+    if isinstance(snap, dict) and "available" in snap:
+        return bool(snap["available"]), snap
+    hosts = (snapshot or {}).get("remote_hosts") or {}
+    host = hosts.get(cfg.get("host_name")) if isinstance(hosts, dict) else None
+    if isinstance(host, dict) and "available" in host:
+        return bool(host["available"]), host
+    return bool(cfg.get("available")), {}
+
+
+def _release_remote_slot(item):
+    if item.get("placement") == "remote":
+        item["last_placement"] = "remote"
+        item["last_remote_host"] = item.get("remote_host")
+        item["last_remote_slot"] = item.get("remote_slot")
+    item["placement"] = None
+    item["remote_slot"] = None
+
+
+def remote_status(store, snapshot=None, now=None):
+    now = time.time() if now is None else now
+    cfg = remote_config(store.limits)
+    capacity = int(cfg.get("capacity", 0))
+    avail, health = remote_available(snapshot, store.limits)
+    slots = []
+    used = 0
+    by_slot = {}
+    for it in store.state["items"].values():
+        if it.get("placement") == "remote" and it["state"] in ("admitted", "running"):
+            used += 1
+            if it.get("remote_slot"):
+                by_slot[int(it["remote_slot"])] = it
+    stale_min = float(cfg.get("stale_minutes", 15))
+    for n in range(1, capacity + 1):
+        it = by_slot.get(n)
+        if it is None:
+            slots.append({"slot": n, "state": "free", "item_id": None})
+            continue
+        hb = it.get("remote_checkpoint_at") or it.get("started_at") or it.get("admitted_at")
+        slots.append({
+            "slot": n, "state": it["state"], "item_id": it["id"],
+            "title": it.get("title"), "host": it.get("remote_host"),
+            "worktree": it.get("remote_worktree"),
+            "artifact_dir": it.get("remote_artifact_dir"),
+            "log_path": it.get("remote_log_path"),
+            "checkpoint_state": it.get("remote_checkpoint_state"),
+            "checkpoint_age_s": None if hb is None else max(0, int(now - hb)),
+            "stale": bool(hb is not None and now - hb > stale_min * 60),
+        })
+    return {
+        "capacity": capacity, "used": used, "free": max(0, capacity - used),
+        "placement_policy": effective_placement_policy(store),
+        "policies": list(PLACEMENT_POLICIES),
+        "host": {"name": cfg.get("host_name"), "address": cfg.get("host_address"),
+                 "user": cfg.get("host_user"), "available": avail,
+                 "health": health,
+                 "worktree_root": cfg.get("worktree_root"),
+                 "artifact_root": cfg.get("artifact_root")},
+        "slots": slots,
+    }
+
+
+def usage(items, snapshot, limits, exclude_urgent=False):
     """Slots consumed by admitted/running items plus cron reservations
-    declared in the snapshot (light-equivalents, design S8)."""
-    u = {"build": 0, "light": 0, "total": 0}
+    declared in the snapshot (light-equivalents, design S8).
+
+    Always reports "urgent": the number of admitted/running urgent
+    items. With exclude_urgent=True the build/light/total counts omit
+    urgent items entirely (cron reservations still count): that is
+    the accounting non-urgent admission decisions are made against,
+    because the urgent pool is additional capacity and light
+    admissions are completely unaffected by urgent occupancy."""
+    u = {"build": 0, "light": 0, "total": 0, "urgent": 0,
+         "remote_build": 0}
+    active_parents = {it["id"] for it in items.values()
+                      if it.get("bundle_parent")
+                      and it["state"] in ("admitted", "running")}
     for it in items.values():
         if it["state"] in ("admitted", "running"):
+            if is_urgent(it):
+                u["urgent"] += 1
+                if exclude_urgent and it.get("placement") != "remote":
+                    continue
+            if it.get("placement") == "remote":
+                u["remote_build"] += 1
+                continue
+            if is_urgent(it) and exclude_urgent:
+                continue
             u[it["resource"]] += 1
             u["total"] += 1
+    # Bundle reservation children (Oct 24, 2026): never admitted or
+    # started themselves, but each reserves one slot of its resource
+    # class for exactly as long as its parent (the coordinator) is
+    # admitted or running — that reservation is the fan-out accounting
+    # of DESIGN S5.5. Children in an active state themselves (a legacy
+    # or manually-started child) were already counted above.
+    for it in items.values():
+        if it.get("reservation") and it.get("bundle") in active_parents \
+                and it["state"] not in ("admitted", "running"):
+            parent = items.get(it.get("bundle"), {})
+            if parent.get("placement") == "remote":
+                u["remote_build"] += 1
+            else:
+                u[it["resource"]] += 1
+                u["total"] += 1
     cron_table = limits.get("cron_reservations", {})
     for name in (snapshot or {}).get("cron_active", []) or []:
         n = int(cron_table.get(name, 0))
         u["light"] += n
         u["total"] += n
     return u
+
+
+def build_admission_cap(u_all, limits):
+    """Capacity for NEW non-urgent build admissions (Pete, Oct 23
+    2026): max(0, build slots - active urgent items). Each active
+    urgent item consumes one build slot of admission capacity,
+    whatever its own resource class. Builds already running above the
+    reduced capacity are grandfathered — the cap binds admissions
+    only, and a new build admits only when the total running build
+    count (u_all["build"], urgent builds included) is below it.
+    Light admissions have no equivalent limiter."""
+    slots = int(lim(limits, "budgets", "build_slots", 1))
+    return max(0, slots - u_all["urgent"])
 
 
 def fits(item, u, limits):
@@ -545,6 +776,88 @@ def build_janitor_snapshot(store, now=None, compiler_alive=False,
     return {"agents": agents, "cron_active": []}
 
 
+# ---------- circuit breaker + executability sanity check ----------
+# (Oct 24, 2026; see the module docstring for the incident and design)
+
+PLACEHOLDER_MARKER = "(brief not supplied at enqueue)"
+
+
+def breaker_threshold(store):
+    return int(lim(store.limits, "circuit_breaker",
+                   "no_progress_threshold", 5))
+
+
+def _trip_breaker(store, item, now, tripped, error, strikes=None):
+    """Fail an item through the circuit breaker: exactly one
+    `circuit_breaker` event per item (the item is terminal afterwards,
+    so no code path can strike it again)."""
+    item["state"] = "failed"
+    item["finished_at"] = now
+    item["worker_agent_id"] = None
+    item["last_error"] = error
+    _emit(store, "circuit_breaker", item, now, {"strikes": strikes})
+    tripped.append(item["id"])
+
+
+def _note_no_progress(store, item, now, tripped, kind, sanity_reason=None):
+    """Record one strike on an item and trip the breaker when the
+    configured threshold is reached. Returns True when the item
+    tripped (and is now failed). Two counters, because the signals
+    differ: `no_progress_strikes` covers admission-side non-progress
+    (kinds "cycle" — a stale admitted reservation that never started
+    — and "sanity" — a failed executability check) and is reset when
+    a worker actually starts; `worker_failure_strikes` covers kind
+    "worker_failure" (a started worker reporting failure/absence) and
+    accumulates across attempts, since a start followed by a failure
+    is not progress. A sanity trip names the failed check in
+    last_error; other trips name the strike count."""
+    field = "worker_failure_strikes" if kind == "worker_failure" \
+        else "no_progress_strikes"
+    item[field] = int(item.get(field, 0)) + 1
+    if item[field] < breaker_threshold(store):
+        return False
+    if kind == "sanity":
+        error = "sanity-check: %s" % sanity_reason
+    else:
+        error = ("circuit-breaker: no progress after %d cycles"
+                 % item[field])
+    _trip_breaker(store, item, now, tripped, error, strikes=item[field])
+    return True
+
+
+def sanity_check(store, item):
+    """Pre-admission executability check (Oct 24, 2026): is this item
+    actually runnable as briefed? Returns a short reason string when
+    the item is NOT executable, or None when it is. Reservation
+    children are never passed here — they are not work items (see
+    do_admit). The placeholder test keys on the exact marker text the
+    old silent default wrote, so pre-fix placeholder briefs already on
+    disk are caught as well as anything flagged at enqueue."""
+    if not (item.get("owner_chat_id") or item.get("owner_chat_name")):
+        return "missing owner"
+    brief_rel = item.get("brief")
+    if not brief_rel:
+        return "missing brief reference"
+    path = brief_rel if os.path.isabs(brief_rel) \
+        else os.path.join(store.dir, brief_rel)
+    try:
+        with open(path) as f:
+            text = f.read()
+    except Exception:
+        return "brief missing or unreadable"
+    if PLACEHOLDER_MARKER in text or item.get("brief_placeholder"):
+        return "placeholder brief"
+    min_bytes = int(lim(store.limits, "circuit_breaker",
+                        "min_brief_bytes", 32))
+    if len(text.encode("utf-8")) < min_bytes:
+        return "brief below minimum substance (%d bytes)" % len(
+            text.encode("utf-8"))
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return "brief has no body beyond the title line"
+    return None
+
+
 def do_requeue_interrupted(store, now=None, max_attempts=JANITOR_MAX_ATTEMPTS):
     """DESIGN S10 standing rule for interrupted items: below the attempt
     cap an interrupted item returns to queued at its original class; at
@@ -553,13 +866,28 @@ def do_requeue_interrupted(store, now=None, max_attempts=JANITOR_MAX_ATTEMPTS):
     now = time.time() if now is None else now
     store.acquire_lock()
     try:
+        _bundle_parent_terminal_cleanup(store, now, [])
         requeued, failed = [], []
         for it in store.state["items"].values():
             if it["state"] != "interrupted":
                 continue
             it["worker_agent_id"] = None
             it["started_at"] = None
-            if int(it.get("attempts", 0)) < int(max_attempts):
+            strikes = max(int(it.get("no_progress_strikes", 0)),
+                          int(it.get("worker_failure_strikes", 0)))
+            if strikes >= breaker_threshold(store):
+                # Circuit breaker (Oct 24, 2026): an item that has
+                # already accumulated the threshold of strikes on
+                # either counter is parked failed here instead of
+                # requeued, even when its raw attempt count is below
+                # the DESIGN S10 cap.
+                tripped = []
+                _trip_breaker(
+                    store, it, now, tripped,
+                    "circuit-breaker: no progress after %d cycles"
+                    % strikes, strikes=strikes)
+                failed.extend(tripped)
+            elif int(it.get("attempts", 0)) < int(max_attempts):
                 it["state"] = "queued"
                 it["finished_at"] = None
                 _emit(store, "requeue", it, now,
@@ -579,6 +907,212 @@ def do_requeue_interrupted(store, now=None, max_attempts=JANITOR_MAX_ATTEMPTS):
         return {"requeued": requeued, "failed": failed}
     finally:
         store.release_lock()
+
+
+# ---------- janitor v2: heartbeat, lease, takeover (Oct 22, 2026) ----------
+
+# The refresher beats every ~60s, so a live janitor is never more than
+# ~2 minutes stale; 900s of staleness is unambiguous (JANITOR-V2-DESIGN
+# S4.1). The takeover guard stops the watchdog from starting a second
+# replacement while the first is still coming up.
+HEARTBEAT_STALE_SECONDS = 900
+TAKEOVER_GUARD_SECONDS = 1800
+TAKEOVER_REPORT_AFTER_SECONDS = 600
+
+
+def _read_json_file(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_json_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def do_heartbeat_write(store, run_id, state=None, hold=None, workers=None,
+                       expires_ts=None, last_scan_ts=None, now=None):
+    """The janitor agent's intent record (janitor-heartbeat-state.json).
+    Merge semantics: fields not supplied keep their previous values, so
+    a turn only states what changed; a different run_id starts a fresh
+    record (a new run inherits nothing from its predecessor). `state`
+    is collapsed to a single line. Called on every janitor turn."""
+    now = time.time() if now is None else now
+    existing = _read_json_file(store.heartbeat_state_path)
+    if existing is None or existing.get("run_id") != run_id:
+        rec = {"run_id": run_id, "state": "", "hold": False, "workers": 0,
+               "expires_ts": None, "last_scan_ts": None}
+    else:
+        rec = dict(existing)
+    if state is not None:
+        rec["state"] = " ".join(str(state).split())
+    if hold is not None:
+        rec["hold"] = bool(hold)
+    if workers is not None:
+        rec["workers"] = int(workers)
+    if expires_ts is not None:
+        rec["expires_ts"] = float(expires_ts)
+    if last_scan_ts is not None:
+        rec["last_scan_ts"] = float(last_scan_ts)
+    rec["updated_ts"] = now
+    _write_json_atomic(store.heartbeat_state_path, rec)
+    return rec
+
+
+def do_heartbeat_beat(store, run_id, now=None, pid=None):
+    """One refresher beat: re-publish the agent's state record as the
+    watchdog-facing janitor-heartbeat.json, but only while this run is
+    still the legitimate janitor. Refuses (returns beat=False with a
+    reason) when the state record is missing or names another run, the
+    lease names another run (a replacement has taken over), or the
+    run's recorded expiry has passed — so a refresher can never keep a
+    dead or superseded run looking alive. The refresher shell loop
+    exits on the first refusal."""
+    now = time.time() if now is None else now
+    st = _read_json_file(store.heartbeat_state_path)
+    if st is None:
+        return {"beat": False, "reason": "no_state_record"}
+    if st.get("run_id") != run_id:
+        return {"beat": False, "reason": "state_run_mismatch"}
+    lease = _read_json_file(store.lease_path)
+    if lease is not None and lease.get("run_id") != run_id:
+        return {"beat": False, "reason": "superseded"}
+    expires = st.get("expires_ts")
+    if expires is not None and now > float(expires):
+        return {"beat": False, "reason": "expired"}
+    hb = {"ts": now, "run_id": run_id,
+          "state": st.get("state", ""), "hold": bool(st.get("hold", False)),
+          "workers": int(st.get("workers") or 0),
+          "state_updated_ts": st.get("updated_ts"),
+          "beat_pid": os.getpid() if pid is None else int(pid)}
+    _write_json_atomic(store.heartbeat_path, hb)
+    return {"beat": True, "ts": now, "run_id": run_id}
+
+
+def do_heartbeat_read(store, stale_after=HEARTBEAT_STALE_SECONDS, now=None):
+    """The watchdog's health probe: presence, freshness and age of
+    janitor-heartbeat.json. A missing or unparseable file reads as
+    absent (never raises)."""
+    now = time.time() if now is None else now
+    hb = _read_json_file(store.heartbeat_path)
+    if hb is None:
+        return {"present": False, "fresh": False, "stale": True,
+                "age_seconds": None, "stale_after": stale_after,
+                "heartbeat": None}
+    try:
+        age = now - float(hb.get("ts", 0))
+    except (TypeError, ValueError):
+        age = float("inf")
+    return {"present": True, "fresh": age <= stale_after,
+            "stale": age > stale_after, "age_seconds": round(age, 1),
+            "stale_after": stale_after, "heartbeat": hb}
+
+
+def do_janitor_lease(store, action, run_id=None, now=None):
+    """Single-janitor ownership (janitor-lease.json). `acquire` takes
+    the lease when it is free, already ours, or the current holder is
+    provably gone — its heartbeat is stale/absent for its run id, or
+    its recorded run expiry has passed. A live holder is never
+    displaced: the second janitor yields (JANITOR-V2-DESIGN S5).
+    `check` reports ownership and touches updated_ts when we own it.
+    `release` removes the lease only for its owner."""
+    now = time.time() if now is None else now
+    lease = _read_json_file(store.lease_path)
+    if action == "status":
+        return {"lease": lease}
+    if action not in ("acquire", "check", "release"):
+        raise GovernorError("unknown lease action %s" % action)
+    if not run_id:
+        raise GovernorError("lease action %s requires a run id" % action)
+    if action == "check":
+        owns = lease is not None and lease.get("run_id") == run_id
+        if owns:
+            lease["updated_ts"] = now
+            _write_json_atomic(store.lease_path, lease)
+        return {"owns": owns, "lease": lease}
+    if action == "release":
+        if lease is not None and lease.get("run_id") == run_id:
+            try:
+                os.remove(store.lease_path)
+            except OSError:
+                pass
+            return {"released": True}
+        return {"released": False, "reason": "not_owner", "lease": lease}
+    # acquire
+    if lease is None or lease.get("run_id") == run_id:
+        rec = {"run_id": run_id,
+               "acquired_ts": (lease or {}).get("acquired_ts", now),
+               "updated_ts": now}
+        _write_json_atomic(store.lease_path, rec)
+        return {"acquired": True, "lease": rec}
+    holder = lease.get("run_id")
+    hb = _read_json_file(store.heartbeat_path)
+    holder_fresh = False
+    if hb is not None and hb.get("run_id") == holder:
+        try:
+            holder_fresh = (now - float(hb.get("ts", 0))) \
+                <= HEARTBEAT_STALE_SECONDS
+        except (TypeError, ValueError):
+            holder_fresh = False
+    st = _read_json_file(store.heartbeat_state_path)
+    holder_expired = False
+    if st is not None and st.get("run_id") == holder \
+            and st.get("expires_ts") is not None:
+        holder_expired = now > float(st["expires_ts"])
+    if holder_fresh and not holder_expired:
+        return {"acquired": False, "reason": "holder_alive", "lease": lease}
+    rec = {"run_id": run_id, "acquired_ts": now, "updated_ts": now,
+           "previous_run_id": holder}
+    _write_json_atomic(store.lease_path, rec)
+    return {"acquired": True, "took_over_from": holder, "lease": rec}
+
+
+def do_janitor_takeover(store, action, by=None, previous_run_id=None,
+                        now=None):
+    """The watchdog's takeover record (janitor-takeover.json). `read`
+    reports the record plus guard state: guard_active within
+    TAKEOVER_GUARD_SECONDS of the takeover, and failed_replacement
+    when a takeover is older than TAKEOVER_REPORT_AFTER_SECONDS and
+    has not yet been reported to Pete (the watchdog separately
+    confirms the heartbeat is still stale before reporting).
+    `record` starts a fresh record (reported reset); `mark-reported`
+    makes the failure report exactly-once per takeover."""
+    now = time.time() if now is None else now
+    rec = _read_json_file(store.takeover_path)
+    if action == "read":
+        if rec is None:
+            return {"takeover": None, "guard_active": False,
+                    "age_seconds": None, "failed_replacement": False}
+        try:
+            age = now - float(rec.get("ts", 0))
+        except (TypeError, ValueError):
+            age = float("inf")
+        return {"takeover": rec,
+                "guard_active": age < TAKEOVER_GUARD_SECONDS,
+                "age_seconds": round(age, 1),
+                "failed_replacement": bool(
+                    age > TAKEOVER_REPORT_AFTER_SECONDS
+                    and not rec.get("reported"))}
+    if action == "record":
+        new = {"ts": now, "by": by or "watchdog",
+               "previous_run_id": previous_run_id, "reported": False}
+        _write_json_atomic(store.takeover_path, new)
+        return {"recorded": True, "takeover": new}
+    if action == "mark-reported":
+        if rec is None:
+            return {"marked": False, "reason": "no_takeover_recorded"}
+        rec["reported"] = True
+        _write_json_atomic(store.takeover_path, rec)
+        return {"marked": True, "takeover": rec}
+    raise GovernorError("unknown takeover action %s" % action)
 
 
 # ---------- operations (each assumes the caller holds the lock, except
@@ -602,16 +1136,142 @@ def _new_id(title, now, items):
     return ident
 
 
+BUILD_PRIORITY_MARKER = "<!-- governor:build-priority -->"
+
+
+def build_priority_block(limits):
+    """The standard low-priority instruction appended to build briefs.
+
+    Policy lives in limits.yaml (build_priority section; Pete, Oct 22,
+    2026): every build, test, clippy, and codegen command a build-class
+    worker runs goes through the governor's wrapper at nice 19 with idle
+    I/O scheduling, so builds cannot starve interactive work. Every spawn
+    path (chat dispatch and janitor ticks alike) hands the worker the
+    stored brief verbatim, so injecting the requirement at enqueue is
+    what carries the policy to the worker.
+    """
+    nice = lim(limits, "build_priority", "build_nice", 19)
+    ionice = lim(limits, "build_priority", "build_ionice", "idle")
+    wrapper = lim(limits, "build_priority", "wrapper", "bgrun.sh")
+    return (
+        "\n\n%s\n"
+        "## Governor build priority (mandatory)\n\n"
+        "Run every build, test, clippy, and codegen command (cargo, npm, "
+        "and similar) through the governor's low-priority wrapper, e.g. "
+        "`~/workspace/parallelism-governor/%s cargo test`. Policy: "
+        "limits.yaml `build_priority` (nice %s, ionice %s). Niceness is "
+        "inherited by child processes, so wrapping the top-level command "
+        "covers rustc, linkers, and other subprocesses. Do not run "
+        "build-class commands unwrapped.\n"
+        % (BUILD_PRIORITY_MARKER, wrapper, nice, ionice))
+
+
+def _with_build_priority(text, limits):
+    if BUILD_PRIORITY_MARKER in text:
+        return text
+    return text.rstrip("\n") + build_priority_block(limits) + "\n"
+
+
+CONSTRAINED_MARKER = "<!-- governor:constrained-fix -->"
+
+
+def constrained_fix_block(limits):
+    """The standard fast-path instruction appended to constrained-fix briefs.
+
+    Pete, Oct 22, 2026: a constrained fix (criteria in STATUS.md,
+    "Constrained-fix fast path"; protocol draft in
+    ~/workspace/your_files/llmdil-testing-protocol.md) verifies locally
+    with lint only, then runs its full build + gate suite on Prometheus
+    via gates_dispatch.py. Injecting the rules into the stored brief at
+    enqueue carries them to every spawn path (chat dispatch and janitor
+    ticks spawn the stored brief verbatim), exactly like the
+    build-priority block above. The policy switch lives in limits.yaml
+    (constrained_fix.enabled); do_enqueue refuses --constrained when it
+    is off.
+    """
+    return (
+        "\n\n%s\n"
+        "## Governor constrained-fix fast path (mandatory)\n\n"
+        "This item is classified as a CONSTRAINED FIX. Local verification "
+        "on this VM is LINT ONLY:\n\n"
+        "- UI changes: in `ui/`, run `npx tsc --noEmit`; run "
+        "`npm run smoke` only when a smoke case already covers the "
+        "touched view.\n"
+        "- Rust changes: `rustfmt --check` on each changed .rs file, "
+        "plus `cargo check -p <affected crate>` and "
+        "`cargo clippy -p <affected crate> --all-targets -- -D warnings` "
+        "- the affected package only.\n"
+        "- Docs/comment-only changes: no build commands; read the edited "
+        "files back.\n\n"
+        "FORBIDDEN locally: full-workspace builds or test suites "
+        "(`cargo test --workspace`, `cargo clippy --workspace`, a local "
+        "`npm run build` gate, any src-tauri gate run). After lint "
+        "passes, push the branch and run the full build + gate suite on "
+        "Prometheus via `~/workspace/parallelism-governor/"
+        "gates_dispatch.py`; merge-and-release-by-default applies on the "
+        "Prometheus result.\n\n"
+        "If the diff outgrows the constrained criteria (extra files or "
+        "areas, API/schema/dependency changes, behavior beyond the "
+        "stated fix), STOP, say so in your report, and follow the full "
+        "path in this brief instead.\n"
+        % CONSTRAINED_MARKER)
+
+
+def _with_constrained_fix(text, limits):
+    if CONSTRAINED_MARKER in text:
+        return text
+    return text.rstrip("\n") + constrained_fix_block(limits) + "\n"
+
+
 def do_enqueue(store, title, cls="P3", resource="light", owner_chat_id=None,
                owner_chat_name=None, brief_text=None, brief_file=None,
                resume_pointer=None, depends_on=None, idempotency_key=None,
-               tracker_ref=None,
-               fanout=1, now=None, _bundle=None, _bundle_index=None):
+               tracker_ref=None, constrained=False, urgent=None,
+               placement_policy=None, remote_host=None,
+               fanout=1, now=None, _bundle=None, _bundle_index=None,
+               allow_no_brief=False, _reservation=False,
+               _parent_brief=None):
     now = time.time() if now is None else now
     if cls not in CLASS_RANK or cls == "P1":
         raise GovernorError("class must be P2, P3 or P4 (P1 bypasses the queue)")
     if resource not in ("build", "light"):
         raise GovernorError("resource must be build or light")
+    if placement_policy is not None and placement_policy not in PLACEMENT_POLICIES:
+        raise GovernorError("placement_policy must be one of: %s"
+                            % ", ".join(PLACEMENT_POLICIES))
+    if urgent is not None:
+        if urgent not in URGENT_CATEGORIES:
+            raise GovernorError(
+                "urgent category must be one of: %s"
+                % ", ".join(URGENT_CATEGORIES))
+        if _bundle is None and fanout and int(fanout) > 1:
+            raise GovernorError(
+                "urgent work is a single scoped item; "
+                "--urgent cannot combine with --fanout")
+    if constrained:
+        if _bundle is None and fanout and int(fanout) > 1:
+            raise GovernorError(
+                "a constrained fix is a single scoped item; "
+                "--constrained cannot combine with --fanout")
+        if not lim(store.limits, "constrained_fix", "enabled", True):
+            raise GovernorError(
+                "constrained-fix fast path is disabled in limits.yaml "
+                "(constrained_fix.enabled)")
+    if _bundle is None and brief_text is None and brief_file is None \
+            and not allow_no_brief:
+        # Oct 24, 2026: a briefless enqueue used to write the
+        # "(brief not supplied at enqueue)" placeholder as the item's
+        # brief, creating work no worker could execute. Refuse it; a
+        # caller that genuinely needs a placeholder/reservation entry
+        # must say so with --allow-no-brief, which flags the item
+        # `brief_placeholder` so the sanity check and circuit breaker
+        # handle it explicitly. Bundle children never reach this
+        # check: they are reservations inheriting the parent's brief
+        # by reference (see the fan-out path below).
+        raise GovernorError(
+            "enqueue requires a brief (--brief-file or --brief-text); "
+            "placeholder briefs are not created silently — pass "
+            "--allow-no-brief for an explicit placeholder item")
     store.acquire_lock()
     try:
         items = store.state["items"]
@@ -628,41 +1288,104 @@ def do_enqueue(store, title, cls="P3", resource="light", owner_chat_id=None,
                 brief_text=brief_text, brief_file=brief_file,
                 resume_pointer=resume_pointer, depends_on=depends_on,
                 idempotency_key=idempotency_key, fanout=int(fanout), now=now,
-                _bundle="self")
+                placement_policy=placement_policy, remote_host=remote_host,
+                _bundle="self", allow_no_brief=allow_no_brief)
+            # Root cause of the Oct 24, 2026 incident: this loop used
+            # to pass brief_text but DROP brief_file, so every child
+            # of a --brief-file enqueue (the normal procedure) fell
+            # into the placeholder default below and was written a
+            # 103-byte "(brief not supplied at enqueue)" brief of its
+            # own — indistinguishable from executable work, so admit
+            # and the janitor cycled the children forever. Children
+            # are slot reservations for the coordinator's own fan-out
+            # (the coordinator spawns its workers against the PARENT
+            # brief), so they are now created as reservations sharing
+            # the parent's brief file by reference; no child brief
+            # file is written at all.
+            parent_brief = items[parent["id"]]["brief"]
             children = []
             for i in range(int(fanout)):
                 child = do_enqueue(
                     store, "%s (child %d of %d)" % (title, i + 1, int(fanout)),
                     cls=cls, resource=resource, owner_chat_id=owner_chat_id,
-                    owner_chat_name=owner_chat_name, brief_text=brief_text,
+                    owner_chat_name=owner_chat_name,
                     resume_pointer=resume_pointer, depends_on=depends_on,
-                    now=now, _bundle=parent["id"], _bundle_index=i)
+                    placement_policy=placement_policy, remote_host=remote_host,
+                    now=now, _bundle=parent["id"], _bundle_index=i,
+                    _reservation=True, _parent_brief=parent_brief)
                 children.append(child["id"])
             return {"id": parent["id"], "bundle": parent["id"],
                     "children": children,
                     "position": queue_position(store, parent["id"], now)}
         ident = _new_id(title, now, items)
-        brief_path = os.path.join(store.briefs_dir, ident + ".md")
-        text = brief_text
-        if text is None and brief_file:
-            with open(brief_file) as f:
-                text = f.read()
-        if text is None:
-            text = "# %s\n\n(brief not supplied at enqueue)\n" % title
-        with open(brief_path, "w") as f:
-            f.write(text)
+        brief_placeholder = False
+        if _reservation:
+            # Reservation child: no brief file of its own; the brief
+            # reference points at the bundle parent's real brief.
+            brief_rel = _parent_brief
+        else:
+            brief_path = os.path.join(store.briefs_dir, ident + ".md")
+            text = brief_text
+            if text is None and brief_file:
+                with open(brief_file) as f:
+                    text = f.read()
+            if text is None:
+                # Reachable only via the explicit --allow-no-brief
+                # opt-in (the top-of-function check refuses the
+                # silent case, and reservations never get here). The
+                # placeholder text is kept for continuity but the
+                # item is flagged, so the sanity check names it and
+                # the breaker parks it instead of cycling it.
+                text = "# %s\n\n(brief not supplied at enqueue)\n" % title
+                brief_placeholder = True
+            if not brief_placeholder:
+                # Brief lint (Nov 26, 2026): an in-scope brief (output
+                # becomes an artifact/UI) must carry Pete's standing
+                # artifact instruction. Rejects before the brief file
+                # is written or any queue event emitted; fix with
+                # brief_lint.py --fix <brief>. Reservations share the
+                # parent's brief and are never linted separately.
+                if _brief_lint_text is None:
+                    raise GovernorError(
+                        "brief_lint.py is missing beside governor.py — "
+                        "cannot lint brief; restore it")
+                ok, reason = _brief_lint_text(text)
+                if not ok:
+                    raise GovernorError(
+                        "enqueue rejected: %s (fix: brief_lint.py --fix "
+                        "<brief>)" % reason)
+            if resource == "build":
+                text = _with_build_priority(text, store.limits)
+            if constrained:
+                text = _with_constrained_fix(text, store.limits)
+            with open(brief_path, "w") as f:
+                f.write(text)
+            brief_rel = os.path.relpath(brief_path, store.dir)
         item = {
             "id": ident, "title": title, "class": cls, "resource": resource,
             "owner_chat_id": owner_chat_id, "owner_chat_name": owner_chat_name,
-            "brief": os.path.relpath(brief_path, store.dir),
+            "brief": brief_rel,
             "resume_pointer": resume_pointer,
             "depends_on": list(depends_on or []),
             "idempotency_key": idempotency_key,
             "tracker_ref": _norm_tracker_ref(tracker_ref),
+            "constrained": bool(constrained),
+            "urgent": urgent,
+            "placement_policy": placement_policy,
+            "placement": None, "remote_host": remote_host,
+            "remote_slot": None, "remote_worktree": None,
+            "remote_artifact_dir": None, "remote_log_path": None,
+            "remote_checkpoint_at": None, "remote_checkpoint_state": None,
             "fanout": int(fanout) if _bundle == "self" else 1,
             "bundle": None if _bundle in (None, "self") else _bundle,
             "bundle_parent": _bundle == "self",
             "bundle_index": _bundle_index,
+            "reservation": bool(_reservation),
+            "executable": not _reservation,
+            "brief_placeholder": brief_placeholder,
+            "no_progress_strikes": 0,
+            "worker_failure_strikes": 0,
+            "last_sanity_error": None,
             "state": "queued",
             "enqueued_at": now, "enqueued_iso": now_iso(now),
             "admitted_at": None, "started_at": None, "finished_at": None,
@@ -679,9 +1402,9 @@ def do_enqueue(store, title, cls="P3", resource="light", owner_chat_id=None,
 
 def queue_position(store, item_id, now):
     items = store.state["items"]
-    queued = [it for it in items.values() if it["state"] == "queued"]
-    queued.sort(key=lambda it: promotion_key(it, now, store.limits))
-    for i, it in enumerate(queued, 1):
+    queued = [it for it in items.values()
+              if it["state"] == "queued" and not it.get("reservation")]
+    for i, it in enumerate(resolution_order(queued, now, store.limits), 1):
         if it["id"] == item_id:
             return i
     return None
@@ -700,16 +1423,64 @@ def _bundle_autocomplete(store, now, events_out):
             events_out.append(("bundle_done", it["id"]))
 
 
+def _bundle_parent_terminal_cleanup(store, now, events_out):
+    """Reverse of _bundle_autocomplete (Oct 24, 2026): when a bundle
+    parent is terminal while children are still queued/admitted and
+    were never started, the children must not orphan — the Oct 24
+    incident's 6 health-folder children cycled in admission for ~6
+    hours after their parent was closed done. Close them with the
+    parent (done if the parent is done, failed otherwise). Children
+    that actually started are left to their own reconcile path.
+    Returns the ids closed."""
+    items = store.state["items"]
+    closed = []
+    for parent in list(items.values()):
+        if not parent.get("bundle_parent") \
+                or parent["state"] not in TERMINAL:
+            continue
+        outcome = "done" if parent["state"] == "done" else "failed"
+        for child in items.values():
+            if child.get("bundle") != parent["id"]:
+                continue
+            if child["state"] not in ("queued", "admitted"):
+                continue
+            if child.get("started_at") is not None \
+                    or child.get("worker_agent_id"):
+                continue
+            child["state"] = outcome
+            child["finished_at"] = now
+            child["admitted_at"] = None
+            if outcome == "failed":
+                child["last_error"] = "bundle parent %s" % parent["state"]
+            _emit(store, outcome, child, now,
+                  {"via": "bundle_parent_terminal"})
+            events_out.append((outcome, child["id"]))
+            closed.append(child["id"])
+    return closed
+
+
 def _reconcile(store, snapshot, now):
     """Compare state against the caller-supplied worker snapshot.
-    Returns (interrupted_ids, requeued_ids)."""
-    interrupted, requeued = [], []
+    Returns (interrupted_ids, requeued_ids, breaker_tripped_ids).
+
+    Circuit breaker (Oct 24, 2026): transitions that represent no
+    progress — a running worker reporting failure/absence, or an
+    admitted reservation that goes stale without the item ever
+    starting — record a no-progress strike; at the configured
+    threshold the item is failed by the breaker instead of cycling
+    again. A running item protected by a fresh checkpoint (the
+    snapshot may carry a `checkpoints` map, the shape produced by
+    extract_checkpoints) is skipped outright: checkpoint protection
+    means the janitor-derived snapshot already lists its worker as
+    running, and this guard keeps a bare snapshot from striking it."""
+    interrupted, requeued, tripped = [], [], []
     items = store.state["items"]
     agents = {}
     for a in (snapshot or {}).get("agents", []) or []:
         aid = a.get("agent_id") or a.get("id")
         if aid:
             agents[aid] = (a.get("status") or "").lower()
+    checkpoints = (snapshot or {}).get("checkpoints")
     stale_min = float(lim(store.limits, "reservations",
                           "admitted_stale_minutes", 5))
     absent_min = float(lim(store.limits, "reservations",
@@ -717,34 +1488,47 @@ def _reconcile(store, snapshot, now):
     for it in items.values():
         wid = it.get("worker_agent_id")
         if it["state"] == "running":
+            if _checkpoint_fresh(it, checkpoints, now):
+                continue  # checkpoint-protected: liveness evidence
             status = agents.get(wid) if wid else None
             if status in ("done", "completed"):
+                _release_remote_slot(it)
                 it["state"] = "done"
                 it["finished_at"] = now
                 _emit(store, "done", it, now, {"via": "reconcile"})
             elif status in ("failed", "interrupted", "unknown"):
+                _release_remote_slot(it)
                 it["state"] = "interrupted"
                 it["finished_at"] = now
                 it["last_error"] = "worker reported %s" % status
                 _emit(store, "interrupt", it, now, {"via": "reconcile"})
-                interrupted.append(it["id"])
+                if not _note_no_progress(store, it, now, tripped,
+                                         "worker_failure"):
+                    interrupted.append(it["id"])
             elif wid not in agents and it.get("started_at") is not None \
                     and (now - it["started_at"]) > absent_min * 60:
+                _release_remote_slot(it)
                 it["state"] = "interrupted"
                 it["finished_at"] = now
                 it["last_error"] = "worker absent from snapshot"
                 _emit(store, "interrupt", it, now, {"via": "reconcile_absent"})
-                interrupted.append(it["id"])
+                if not _note_no_progress(store, it, now, tripped,
+                                         "worker_failure"):
+                    interrupted.append(it["id"])
         elif it["state"] == "admitted":
             live = wid is not None and agents.get(wid) == "running"
             if not live and it.get("admitted_at") is not None \
                     and (now - it["admitted_at"]) > stale_min * 60:
+                if it.get("started_at") is None and _note_no_progress(
+                        store, it, now, tripped, "cycle"):
+                    continue  # breaker tripped: failed, not requeued
+                _release_remote_slot(it)
                 it["state"] = "queued"
                 it["admitted_at"] = None
                 it["worker_agent_id"] = None
                 _emit(store, "requeue", it, now, {"via": "stale_reservation"})
                 requeued.append(it["id"])
-    return interrupted, requeued
+    return interrupted, requeued, tripped
 
 
 def do_admit(store, snapshot, now=None, load1=None,
@@ -753,41 +1537,202 @@ def do_admit(store, snapshot, now=None, load1=None,
     admitted items outside this call. Resources in block_resources are
     treated as fully occupied for this pass (the janitor's unexplained-
     compiler guard blocks "build" this way) while other resources are
-    admitted normally."""
+    admitted normally.
+
+    Two lanes, resolved in this order (urgent work: Pete, Oct 23,
+    2026). The URGENT lane admits items carrying a qualifying urgent
+    category against the urgent slot pool only — the build/light/
+    total caps and the load circuit breaker do not bind them, so an
+    urgent item admits even in a pass where the breaker is tripped.
+    Unfinished dependencies and a per-pass resource block still bind
+    them: both are correctness/safety constraints, not capacity. The
+    pre-admission executability sanity check (Oct 24, 2026) binds both
+    lanes for the same reason — an item whose brief is missing or a
+    placeholder is not executable however urgent it is. The
+    NON-URGENT lane then runs only when the breaker is untripped,
+    against budgets that exclude urgent occupancy — with one
+    exception: new build admissions are capped by build_admission_cap
+    (build slots minus active urgent items), so urgent occupancy
+    throttles build intake while never touching light intake."""
     started = time.monotonic()
     now = time.time() if now is None else now
     load1 = read_loadavg() if load1 is None else load1
     store.acquire_lock()
     try:
-        interrupted, requeued = _reconcile(store, snapshot, now)
+        interrupted, requeued, tripped = _reconcile(store, snapshot, now)
         _bundle_autocomplete(store, now, [])
+        _bundle_parent_terminal_cleanup(store, now, [])
         threshold = float(lim(store.limits, "circuit_breaker",
                                "loadavg_threshold", 5.0))
         breaker = load1 > threshold
         admitted = []
-        if not breaker:
-            u = usage(store.state["items"], snapshot, store.limits)
-            queued = [it for it in store.state["items"].values()
+        urgent_admitted = []
+        items = store.state["items"]
+        u_all = usage(items, snapshot, store.limits)
+        u_norm = usage(items, snapshot, store.limits, exclude_urgent=True)
+        urgent_slots = int(lim(store.limits, "budgets", "urgent_slots", 0))
+        total_cap = int(lim(store.limits, "budgets", "total_workers", 5))
+        # Pre-admission executability sanity check (Oct 24, 2026):
+        # reservation children are not work items and never enter
+        # admission; every other queued, deps-ready candidate is
+        # checked before either lane may promote it. A failing item
+        # stays queued with the failure on its record and in this
+        # result, and takes a no-progress strike; at the breaker
+        # threshold it is parked failed with a sanity-check error
+        # instead of being re-examined forever.
+        sanity_failed = []
+        candidates = [it for it in items.values()
                       if it["state"] == "queued"
-                      and deps_done(it, store.state["items"])]
-            queued.sort(key=lambda it: promotion_key(it, now, store.limits))
-            for it in queued:  # skip items that do not fit; never block behind one
-                if it["resource"] in block_resources:
+                      and not it.get("reservation")
+                      and deps_done(it, items)]
+        queued = []
+        for it in candidates:
+            reason = sanity_check(store, it)
+            if reason is None:
+                it["last_sanity_error"] = None
+                queued.append(it)
+                continue
+            it["last_sanity_error"] = reason
+            _note_no_progress(store, it, now, tripped, "sanity",
+                              sanity_reason=reason)
+            sanity_failed.append(
+                {"id": it["id"], "reason": reason,
+                 "strikes": int(it.get("no_progress_strikes", 0))})
+        queued.sort(key=lambda it: promotion_key(it, now, store.limits))
+
+        placements = {}
+        remote_cfg = remote_config(store.limits)
+        remote_capacity = int(remote_cfg.get("capacity", 0))
+        remote_avail, _remote_health = remote_available(snapshot, store.limits)
+
+        def _placement_for(it, urgent_lane):
+            if it["resource"] != "build":
+                return "local"
+            policy = effective_placement_policy(store, it)
+            local_ok = True
+            if not urgent_lane:
+                if breaker or "build" in block_resources:
+                    local_ok = False
+                elif u_norm["total"] + 1 > total_cap:
+                    local_ok = False
+                elif u_all["build"] + 1 > build_admission_cap(u_all, store.limits):
+                    local_ok = False
+            elif "build" in block_resources:
+                local_ok = False
+            remote_ok = (remote_avail and remote_capacity > 0
+                         and "remote_build" not in block_resources
+                         and u_all["remote_build"] + 1 <= remote_capacity)
+            order = {"remote_first": ("remote", "local"),
+                     "local_first": ("local", "remote"),
+                     "remote_only": ("remote",),
+                     "local_only": ("local",)}[policy]
+            for place in order:
+                if place == "remote" and remote_ok:
+                    return "remote"
+                if place == "local" and local_ok:
+                    return "local"
+            return None
+
+        def _admit(it, urgent_lane, placement="local"):
+            it["state"] = "admitted"
+            it["admitted_at"] = now
+            it["attempts"] += 1
+            it["placement"] = placement if it["resource"] == "build" else None
+            if placement == "remote":
+                used_slots = {int(x["remote_slot"]) for x in items.values()
+                              if x.get("placement") == "remote"
+                              and x["state"] in ("admitted", "running")
+                              and x.get("remote_slot")}
+                slot = next((n for n in range(1, remote_capacity + 1)
+                             if n not in used_slots), None)
+                it["remote_slot"] = slot
+                it["remote_host"] = it.get("remote_host") or remote_cfg.get("host_name")
+                slug = slugify(it["title"]) or it["id"]
+                wt_root = str(remote_cfg.get("worktree_root") or "").rstrip("\\/")
+                art_root = str(remote_cfg.get("artifact_root") or "").rstrip("\\/")
+                sep = "\\" if "\\" in wt_root else "/"
+                it["remote_worktree"] = sep.join(
+                    [x for x in (wt_root, slug, it["id"]) if x])
+                it["remote_artifact_dir"] = sep.join(
+                    [x for x in (art_root, it["id"]) if x])
+                it["remote_log_path"] = it["remote_artifact_dir"] + sep + "build.log"
+                u_all["remote_build"] += 1
+                if not urgent_lane:
+                    u_norm["remote_build"] += 1
+            else:
+                u_all[it["resource"]] += 1
+                u_all["total"] += 1
+                if not urgent_lane:
+                    u_norm[it["resource"]] += 1
+                    u_norm["total"] += 1
+            if urgent_lane:
+                u_all["urgent"] += 1
+                urgent_admitted.append(it["id"])
+            placements[it["id"]] = {
+                "placement": it.get("placement"),
+                "policy": effective_placement_policy(store, it),
+                "host": it.get("remote_host") if placement == "remote" else None,
+                "slot": it.get("remote_slot"),
+                "worktree": it.get("remote_worktree"),
+                "artifact_dir": it.get("remote_artifact_dir"),
+                "log_path": it.get("remote_log_path"),
+            }
+            if it.get("bundle_parent"):
+                # Reserve the fan-out slots in this pass's accounting
+                # too (usage() counts them from state on later
+                # passes): each reservation child holds one slot of
+                # its resource class while the parent is active.
+                for child in items.values():
+                    if child.get("bundle") == it["id"] \
+                            and child.get("reservation") \
+                            and child["state"] not in TERMINAL:
+                        if placement == "remote":
+                            u_all["remote_build"] += 1
+                            if not urgent_lane:
+                                u_norm["remote_build"] += 1
+                        else:
+                            u_all[child["resource"]] += 1
+                            u_all["total"] += 1
+                            if not urgent_lane:
+                                u_norm[child["resource"]] += 1
+                                u_norm["total"] += 1
+            _emit(store, "admit", it, now)
+            admitted.append(it["id"])
+
+        # Urgent lane first: urgent admissions resolve before any
+        # non-urgent admission in the same pass, breaker or not.
+        for it in queued:
+            if not is_urgent(it):
+                continue
+            if u_all["urgent"] + 1 <= urgent_slots:
+                place = _placement_for(it, True)
+                if place is not None:
+                    _admit(it, True, place)
+        for it in queued:
+            if is_urgent(it) or it["state"] != "queued":
+                continue
+            if it["resource"] == "build":
+                place = _placement_for(it, False)
+                if place is None:
                     continue
-                if fits(it, u, store.limits):
-                    it["state"] = "admitted"
-                    it["admitted_at"] = now
-                    it["attempts"] += 1
-                    u[it["resource"]] += 1
-                    u["total"] += 1
-                    _emit(store, "admit", it, now)
-                    admitted.append(it["id"])
+                _admit(it, False, place)
+            else:
+                if breaker or it["resource"] in block_resources:
+                    continue
+                if not fits(it, u_norm, store.limits):
+                    continue
+                _admit(it, False, "local")
         store.state["updated_at"] = now_iso(now)
         store.save_state()
         duration = time.monotonic() - started
-        result = {"admitted": admitted, "interrupted": interrupted,
+        result = {"admitted": admitted, "urgent_admitted": urgent_admitted,
+                  "interrupted": interrupted,
                   "requeued": requeued, "circuit_breaker": breaker,
+                  "sanity_failed": sanity_failed,
+                  "circuit_breaker_tripped": tripped,
                   "blocked_resources": sorted(block_resources),
+                  "placements": placements,
+                  "remote_build": remote_status(store, snapshot, now),
                   "load1": load1, "duration_s": round(duration, 6)}
         store.record_pass(duration, len(admitted))
         return result
@@ -808,6 +1753,13 @@ def do_started(store, item_id, worker_agent_id, now=None, tracker_ref=None):
         it["state"] = "running"
         it["worker_agent_id"] = worker_agent_id
         it["started_at"] = now
+        # A worker starting cures admission-side non-progress
+        # (Oct 24, 2026): reset the no-progress strikes and clear any
+        # recorded sanity failure. Worker-failure strikes are NOT
+        # reset — they accumulate across attempts by design, because
+        # a start followed by a failure is not progress.
+        it["no_progress_strikes"] = 0
+        it["last_sanity_error"] = None
         if tracker_ref is not None:
             it["tracker_ref"] = _norm_tracker_ref(tracker_ref)
         _emit(store, "start", it, now)
@@ -878,6 +1830,45 @@ def do_checkpoint_line(store, item_id, state, now=None):
     return "%s %s" % (CHECKPOINT_MARKER, json.dumps(payload))
 
 
+def do_set_placement_policy(store, policy, now=None):
+    if policy not in PLACEMENT_POLICIES:
+        raise GovernorError("placement_policy must be one of: %s"
+                            % ", ".join(PLACEMENT_POLICIES))
+    now = time.time() if now is None else now
+    store.acquire_lock()
+    try:
+        settings = store.state.setdefault("settings", {})
+        settings["placement_policy"] = policy
+        store.append_event({"type": "set_placement_policy", "ts": now,
+                            "placement_policy": policy})
+        store.state["updated_at"] = now_iso(now)
+        store.save_state()
+        return {"placement_policy": policy,
+                "remote_build": remote_status(store, None, now)}
+    finally:
+        store.release_lock()
+
+
+def do_remote_heartbeat(store, item_id, state=None, now=None):
+    now = time.time() if now is None else now
+    store.acquire_lock()
+    try:
+        it = store.state["items"].get(item_id)
+        if it is None:
+            raise GovernorError("unknown item %s" % item_id)
+        if it.get("placement") != "remote":
+            raise GovernorError("item %s is not remote-placed" % item_id)
+        it["remote_checkpoint_at"] = now
+        it["remote_checkpoint_state"] = state
+        _emit(store, "remote_heartbeat", it, now, {"state": state})
+        store.state["updated_at"] = now_iso(now)
+        store.save_state()
+        return {"id": item_id, "remote_slot": it.get("remote_slot"),
+                "checkpoint_at": now_iso(now), "state": state}
+    finally:
+        store.release_lock()
+
+
 def do_close(store, item_id, outcome, error=None, now=None):
     now = time.time() if now is None else now
     store.acquire_lock()
@@ -887,11 +1878,14 @@ def do_close(store, item_id, outcome, error=None, now=None):
             raise GovernorError("unknown item %s" % item_id)
         if it["state"] in TERMINAL:
             raise GovernorError("item %s already %s" % (item_id, it["state"]))
+        _release_remote_slot(it)
         it["state"] = outcome
         it["finished_at"] = now
         if error:
             it["last_error"] = error
         _emit(store, outcome, it, now)
+        if it.get("bundle_parent"):
+            _bundle_parent_terminal_cleanup(store, now, [])
         _bundle_autocomplete(store, now, [])
         store.state["updated_at"] = now_iso(now)
         store.save_state()
@@ -910,41 +1904,52 @@ def status_text(store, now=None, load1=None):
     u = usage(items, None, limits)
     lines = []
     lines.append("Parallelism governor status (%s)" % now_iso(now))
-    lines.append("Limits: build %d, light %d, total %d | load1 %.2f "
+    lines.append("Limits: build %d, light %d, total %d, urgent %d | load1 %.2f "
                  "(circuit breaker at %.1f) | aging +1 class per %s min, cap %s"
                  % (lim(limits, "budgets", "build_slots", 1),
                     lim(limits, "budgets", "light_slots", 4),
                     lim(limits, "budgets", "total_workers", 5),
+                    lim(limits, "budgets", "urgent_slots", 0),
                     load1,
                     float(lim(limits, "circuit_breaker", "loadavg_threshold", 5.0)),
                     lim(limits, "aging", "promote_after_minutes", 60),
                     lim(limits, "aging", "cap_class", "P2")))
+    rs = remote_status(store, None, now)
+    lines.append("Remote build: %d/%d used, %d free | policy %s | host %s %s"
+                 % (rs["used"], rs["capacity"], rs["free"],
+                    rs["placement_policy"], rs["host"]["name"],
+                    "available" if rs["host"]["available"] else "unavailable"))
     gates = limits.get("gates", {})
     lines.append("Gates: janitor cron %s; interim AGENTS.md cap %s"
                  % ("ACTIVE" if gates.get("janitor_cron_active") else "NOT active",
                     "IN FORCE" if gates.get("interim_cap_in_force") else "retired"))
     active = [it for it in items.values() if it["state"] in ("admitted", "running")]
     active.sort(key=lambda it: (it["state"], it.get("started_at") or 0))
-    lines.append("Running/admitted (%d workers: build %d/%d, light %d/%d, total %d/%d):"
+    lines.append("Running/admitted (%d workers: build %d/%d, light %d/%d, total %d/%d, urgent %d/%d):"
                  % (len(active), u["build"], lim(limits, "budgets", "build_slots", 1),
                     u["light"], lim(limits, "budgets", "light_slots", 4),
-                    u["total"], lim(limits, "budgets", "total_workers", 5)))
+                    u["total"], lim(limits, "budgets", "total_workers", 5),
+                    u["urgent"], lim(limits, "budgets", "urgent_slots", 0)))
     for it in active:
         since = it.get("started_at") or it.get("admitted_at") or now
-        lines.append("  - [%s %s %s] %s — %s — %d min — %s"
-                     % (it["state"], it["class"], it["resource"], it["title"],
+        tag = " URGENT:%s" % it["urgent"] if is_urgent(it) else ""
+        lines.append("  - [%s %s %s%s] %s — %s — %d min — %s"
+                     % (it["state"], it["class"], it["resource"], tag,
+                        it["title"],
                         it["id"], max(0, int((now - since) / 60)),
                         it.get("owner_chat_name") or it.get("owner_chat_id") or "?"))
     if not active:
         lines.append("  (none)")
-    queued = [it for it in items.values() if it["state"] == "queued"]
-    queued.sort(key=lambda it: promotion_key(it, now, limits))
-    lines.append("Queued (%d, in promotion order):" % len(queued))
-    for i, it in enumerate(queued, 1):
+    queued = [it for it in items.values()
+              if it["state"] == "queued" and not it.get("reservation")]
+    lines.append("Queued (%d, in admission order):" % len(queued))
+    for i, it in enumerate(resolution_order(queued, now, limits), 1):
         eff = rank_name(effective_rank(it, now, limits))
         blocked = "" if deps_done(it, items) else " [blocked: deps]"
-        lines.append("  %d. [%s eff %s %s] %s — %s%s"
-                     % (i, it["class"], eff, it["resource"], it["title"],
+        tag = " URGENT:%s" % it["urgent"] if is_urgent(it) else ""
+        lines.append("  %d. [%s eff %s %s%s] %s — %s%s"
+                     % (i, it["class"], eff, it["resource"], tag,
+                        it["title"],
                         it["id"], blocked))
     if not queued:
         lines.append("  (none)")
@@ -1009,11 +2014,37 @@ def main(argv=None):
     p.add_argument("--tracker-ref",
                    help="Work Tracker entry id this item is linked to "
                         "(enables checkpoint protection)")
+    p.add_argument("--constrained", action="store_true",
+                   help="classify as a constrained fix: injects the "
+                        "fast-path block (local lint only, full gates on "
+                        "Prometheus) into the brief; criteria in STATUS.md")
+    p.add_argument("--urgent", choices=list(URGENT_CATEGORIES),
+                   default=None,
+                   help="classify as urgent work in this qualifying "
+                        "category (Pete, Oct 23 2026): the item admits "
+                        "into the dedicated urgent slots regardless of "
+                        "the build/light/total caps and the load "
+                        "circuit breaker; normal features and ordinary "
+                        "bug reports must not be marked urgent")
+    p.add_argument("--placement-policy", choices=list(PLACEMENT_POLICIES),
+                   default=None,
+                   help="per-job build placement override: remote_first, "
+                        "local_first, remote_only, or local_only")
+    p.add_argument("--remote-host",
+                   help="remote build host name (default from limits.yaml)")
     p.add_argument("--fanout", type=int, default=1)
+    p.add_argument("--allow-no-brief", action="store_true",
+                   help="create an explicitly flagged placeholder item "
+                        "without a brief (Oct 24 2026: briefless "
+                        "enqueues are otherwise refused; placeholder "
+                        "items fail the pre-admission sanity check and "
+                        "are parked by the circuit breaker)")
 
     p = sub.add_parser("admit")
     p.add_argument("--snapshot", help="JSON snapshot file from subagent.list "
                                      "('-' for stdin); omit for an empty snapshot")
+    p.add_argument("--block-remote-build", action="store_true",
+                   help="treat remote build capacity as unavailable this pass")
     p.add_argument("--block-build", action="store_true",
                    help="treat build capacity as fully occupied this pass "
                         "(janitor unexplained-compiler guard)")
@@ -1047,6 +2078,42 @@ def main(argv=None):
 
     sub.add_parser("requeue-interrupted")
 
+    p = sub.add_parser("heartbeat-write")
+    p.add_argument("--run-id", required=True,
+                   help="this janitor run's id, verbatim from its "
+                        "scheduled-run handoff header")
+    p.add_argument("--state", help="one-line description of current work")
+    p.add_argument("--hold", choices=["true", "false"],
+                   help="whether the janitor is holding (HOLD file)")
+    p.add_argument("--workers", type=int,
+                   help="active worker count to publish")
+    p.add_argument("--expires-ts", type=float,
+                   help="epoch seconds when this run's budget ends "
+                        "(+grace); the refresher stops at expiry")
+    p.add_argument("--last-scan-ts", type=float,
+                   help="epoch seconds of the last refill scan")
+
+    p = sub.add_parser("heartbeat-beat")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--pid", type=int,
+                   help="pid to record as the refresher's (defaults to "
+                        "this process's pid)")
+
+    p = sub.add_parser("heartbeat-read")
+    p.add_argument("--stale-after", type=int, default=HEARTBEAT_STALE_SECONDS,
+                   help="staleness threshold in seconds (default 900)")
+
+    p = sub.add_parser("janitor-lease")
+    p.add_argument("--action", required=True,
+                   choices=["acquire", "check", "release", "status"])
+    p.add_argument("--run-id")
+
+    p = sub.add_parser("janitor-takeover")
+    p.add_argument("--action", required=True,
+                   choices=["read", "record", "mark-reported"])
+    p.add_argument("--by", default="watchdog")
+    p.add_argument("--previous-run-id")
+
     p = sub.add_parser("started")
     p.add_argument("--id", required=True)
     p.add_argument("--worker", required=True)
@@ -1067,6 +2134,12 @@ def main(argv=None):
     p.add_argument("--error")
 
     sub.add_parser("status")
+    sub.add_parser("remote-status")
+    p = sub.add_parser("set-placement-policy")
+    p.add_argument("--policy", required=True, choices=list(PLACEMENT_POLICIES))
+    p = sub.add_parser("remote-heartbeat")
+    p.add_argument("--id", required=True)
+    p.add_argument("--state")
     sub.add_parser("rebuild")
 
     args = ap.parse_args(argv)
@@ -1083,12 +2156,19 @@ def main(argv=None):
                              depends_on=args.depends_on,
                              idempotency_key=args.idempotency_key,
                              tracker_ref=args.tracker_ref,
-                             fanout=args.fanout)
+                             constrained=args.constrained,
+                             urgent=args.urgent,
+                             placement_policy=args.placement_policy,
+                             remote_host=args.remote_host,
+                             fanout=args.fanout,
+                             allow_no_brief=args.allow_no_brief)
             print(json.dumps(out))
         elif args.cmd == "admit":
             snapshot = _load_snapshot(args.snapshot)
             load_override = os.environ.get("GOVERNOR_LOAD1")
-            blocked = frozenset(["build"]) if args.block_build else frozenset()
+            blocked = frozenset(
+                (["build"] if args.block_build else [])
+                + (["remote_build"] if args.block_remote_build else []))
             out = do_admit(store, snapshot,
                            load1=float(load_override) if load_override else None,
                            block_resources=blocked)
@@ -1136,6 +2216,27 @@ def main(argv=None):
                               "count": len(checkpoints)}))
         elif args.cmd == "requeue-interrupted":
             print(json.dumps(do_requeue_interrupted(store)))
+        elif args.cmd == "heartbeat-write":
+            out = do_heartbeat_write(
+                store, args.run_id, state=args.state,
+                hold=None if args.hold is None else args.hold == "true",
+                workers=args.workers, expires_ts=args.expires_ts,
+                last_scan_ts=args.last_scan_ts)
+            print(json.dumps(out))
+        elif args.cmd == "heartbeat-beat":
+            out = do_heartbeat_beat(store, args.run_id, pid=args.pid)
+            print(json.dumps(out))
+            return 0 if out.get("beat") else 4
+        elif args.cmd == "heartbeat-read":
+            print(json.dumps(do_heartbeat_read(
+                store, stale_after=args.stale_after)))
+        elif args.cmd == "janitor-lease":
+            print(json.dumps(do_janitor_lease(
+                store, args.action, run_id=args.run_id)))
+        elif args.cmd == "janitor-takeover":
+            print(json.dumps(do_janitor_takeover(
+                store, args.action, by=args.by,
+                previous_run_id=args.previous_run_id)))
         elif args.cmd == "started":
             print(json.dumps(do_started(store, args.id, args.worker,
                                         tracker_ref=args.tracker_ref)))
@@ -1151,6 +2252,12 @@ def main(argv=None):
             load_override = os.environ.get("GOVERNOR_LOAD1")
             print(status_text(store,
                               load1=float(load_override) if load_override else None))
+        elif args.cmd == "remote-status":
+            print(json.dumps(remote_status(store)))
+        elif args.cmd == "set-placement-policy":
+            print(json.dumps(do_set_placement_policy(store, args.policy)))
+        elif args.cmd == "remote-heartbeat":
+            print(json.dumps(do_remote_heartbeat(store, args.id, args.state)))
         elif args.cmd == "rebuild":
             store.acquire_lock()
             try:

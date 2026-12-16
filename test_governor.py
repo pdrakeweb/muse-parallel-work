@@ -42,11 +42,13 @@ class GovernorCase(unittest.TestCase):
         path = os.path.join(self.dir, "limits.yaml")
         with open(path) as f:
             text = f.read()
-        for old, new in (("build_slots: 2", "build_slots: 1"),
+        for old, new in (("build_slots: 3", "build_slots: 1"),
+                         ("build_slots: 2", "build_slots: 1"),
                          ("light_slots: 9", "light_slots: 4"),
                          ("total_workers: 10", "total_workers: 5"),
                          ("loadavg_threshold: 15.0",
-                          "loadavg_threshold: 12.0")):
+                          "loadavg_threshold: 12.0"),
+                         ("capacity: 10", "capacity: 0")):
             text = text.replace(old, new)
         with open(path, "w") as f:
             f.write(text)
@@ -57,6 +59,15 @@ class GovernorCase(unittest.TestCase):
 
     def enqueue(self, title, **kw):
         kw.setdefault("now", T0)
+        # Oct 24, 2026: briefless enqueues are refused and admission
+        # sanity-checks owner + brief substance, so the default test
+        # item carries both (individual tests override as needed).
+        kw.setdefault("owner_chat_id", "test-chat")
+        if "brief_text" not in kw and "brief_file" not in kw \
+                and not kw.get("allow_no_brief"):
+            kw["brief_text"] = ("# %s\n\nDo the work the title names, "
+                                "then report back with evidence.\n"
+                                % title)
         return gov.do_enqueue(self.store, title, **kw)
 
     def admit(self, snapshot=EMPTY, now=T0, load1=1.0):
@@ -155,37 +166,32 @@ class TestPromotionOrder(GovernorCase):
 
 class TestFanout(GovernorCase):
     def test_bundle_children_consume_individual_slots(self):
+        # Reservation semantics (Oct 24, 2026): children are slot
+        # reservations, not work items — only the parent is admitted,
+        # but while the parent is active every child counts against
+        # the budgets (DESIGN S5.5 fan-out accounting).
         res = self.enqueue("code review bundle", cls="P4", fanout=11)
         self.assertEqual(len(res["children"]), 11)
         out = self.admit()
-        # Parent (coordinator, light) + 4 children = 5 total, light cap 4
-        # means parent + 3 children admitted if parent admitted first.
-        admitted_items = [self.items()[i] for i in out["admitted"]]
-        self.assertLessEqual(len(out["admitted"]), 5)
-        lights_used = sum(1 for it in admitted_items
-                          if it["resource"] == "light")
-        self.assertLessEqual(lights_used, 4)
-        children_admitted = [it for it in admitted_items if it.get("bundle")]
-        self.assertEqual(len(out["admitted"]),
-                         len(children_admitted)
-                         + (1 if res["id"] in out["admitted"] else 0))
-        queued_children = [it for it in self.items().values()
-                           if it.get("bundle") and it["state"] == "queued"]
-        self.assertEqual(len(children_admitted) + len(queued_children), 11)
+        self.assertEqual(out["admitted"], [res["id"]])
+        for child in res["children"]:
+            self.assertEqual(self.items()[child]["state"], "queued")
+            self.assertTrue(self.items()[child]["reservation"])
+        u = gov.usage(self.items(), EMPTY, self.store.limits)
+        self.assertEqual(u["total"], 12)  # parent + 11 reservations
+        self.assertEqual(u["light"], 12)
+        # The reservations hold the capacity: nothing else admits.
+        self.enqueue("other work", now=T0 + 1)
+        out2 = self.admit(now=T0 + 2)
+        self.assertEqual(out2["admitted"], [])
 
     def test_bundle_parent_completes_when_children_done(self):
         res = self.enqueue("small bundle", fanout=2)
         out = self.admit()
-        for iid in out["admitted"]:
-            gov.do_started(self.store, iid, "w-" + iid, now=T0)
-        snap = running_snapshot(*["w-" + i for i in out["admitted"]])
+        self.assertEqual(out["admitted"], [res["id"]])
+        gov.do_started(self.store, res["id"], "w-parent", now=T0)
         for child in res["children"]:
-            if self.items()[child]["state"] == "running":
-                gov.do_close(self.store, child, "done", now=T0 + 5)
-        out2 = self.admit(snapshot=snap, now=T0 + 6)
-        for iid in out2["admitted"]:
-            gov.do_started(self.store, iid, "w-" + iid, now=T0 + 6)
-            gov.do_close(self.store, iid, "done", now=T0 + 7)
+            gov.do_close(self.store, child, "done", now=T0 + 5)
         self.assertEqual(self.items()[res["id"]]["state"], "done")
 
 
@@ -313,7 +319,10 @@ class TestCli(unittest.TestCase):
                     [sys.executable, script, "--dir", d] + list(argv),
                     capture_output=True, text=True, env=env, timeout=30)
 
-            r = run("enqueue", "--title", "cli job", "--resource", "build")
+            r = run("enqueue", "--title", "cli job", "--resource", "build",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# cli job\n\nDo the work, then "
+                                    "report back with evidence.\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             iid = json.loads(r.stdout)["id"]
             with open(os.path.join(d, "snap.json"), "w") as f:
@@ -528,7 +537,10 @@ class TestCheckpointCli(unittest.TestCase):
                     capture_output=True, text=True, env=env, timeout=30)
 
             r = run("enqueue", "--title", "checkpoint cli job",
-                    "--tracker-ref", "72")
+                    "--tracker-ref", "72",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# checkpoint cli job\n\nDo the work, "
+                                    "then report back with evidence.\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             iid = json.loads(r.stdout)["id"]
             r = run("admit")
@@ -649,7 +661,10 @@ class TestSetTrackerRefCli(unittest.TestCase):
                     [sys.executable, script, "--dir", d] + list(argv),
                     capture_output=True, text=True, env=env, timeout=30)
 
-            r = run("enqueue", "--title", "unlinked job")
+            r = run("enqueue", "--title", "unlinked job",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# unlinked job\n\nDo the work, then "
+                                    "report back with evidence.\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             iid = json.loads(r.stdout)["id"]
             r = run("set-tracker-ref", "--id", iid, "--tracker-ref", "91")
@@ -794,7 +809,10 @@ class TestJanitorCli(unittest.TestCase):
                     [sys.executable, script, "--dir", d] + list(argv),
                     capture_output=True, text=True, env=env, timeout=30)
 
-            r = run("enqueue", "--title", "janitor cli job")
+            r = run("enqueue", "--title", "janitor cli job",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# janitor cli job\n\nDo the work, "
+                                    "then report back with evidence.\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             snap_path = os.path.join(d, "janitor-snap.json")
             r = run("janitor-snapshot", "--out", snap_path)
@@ -942,7 +960,10 @@ class TestCheckpointLineCli(unittest.TestCase):
                     capture_output=True, text=True, env=env, timeout=30)
 
             r = run("enqueue", "--title", "linked job",
-                    "--tracker-ref", "72")
+                    "--tracker-ref", "72",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# linked job\n\nDo the work, then "
+                                    "report back with evidence.\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             iid = json.loads(r.stdout)["id"]
             before = time.time()
@@ -955,7 +976,10 @@ class TestCheckpointLineCli(unittest.TestCase):
             self.assertEqual(cp["state"], "cli state")
             self.assertGreaterEqual(cp["ts"], before - 1)
             self.assertLessEqual(cp["ts"], time.time() + 1)
-            r = run("enqueue", "--title", "unlinked job")
+            r = run("enqueue", "--title", "unlinked job",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# unlinked job\n\nDo the work, then "
+                                    "report back with evidence.\n")
             iid2 = json.loads(r.stdout)["id"]
             r = run("checkpoint-line", "--id", iid2, "--state", "x")
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
@@ -1037,5 +1061,876 @@ class TestMalformedCheckpoints(GovernorCase):
         self.assertEqual(self._malformed(entries), [])
 
 
+class TestJanitorV2(GovernorCase):
+    """Janitor v2 heartbeat / lease / takeover (JANITOR-V2-DESIGN.md,
+    Oct 22, 2026). All clocks are explicit; files live in the temp
+    governor directory from GovernorCase."""
+
+    RUN_A = "run-aaaa"
+    RUN_B = "run-bbbb"
+
+    def write(self, run=RUN_A, **kw):
+        kw.setdefault("now", T0)
+        return gov.do_heartbeat_write(self.store, run, **kw)
+
+    def beat(self, run=RUN_A, now=T0):
+        return gov.do_heartbeat_beat(self.store, run, now=now, pid=4242)
+
+    # ----- heartbeat write / beat / read -----
+
+    def test_heartbeat_write_fields_and_merge(self):
+        rec = self.write(state="two\nlines   here", hold=True, workers=3,
+                         expires_ts=T0 + 86400, last_scan_ts=T0 - 60)
+        self.assertEqual(rec["run_id"], self.RUN_A)
+        self.assertEqual(rec["state"], "two lines here")
+        self.assertTrue(rec["hold"])
+        self.assertEqual(rec["workers"], 3)
+        self.assertEqual(rec["expires_ts"], T0 + 86400)
+        self.assertEqual(rec["last_scan_ts"], T0 - 60)
+        self.assertEqual(rec["updated_ts"], T0)
+        # A later turn states only what changed; the rest is kept.
+        rec2 = self.write(state="idle", now=T0 + 120)
+        self.assertEqual(rec2["state"], "idle")
+        self.assertTrue(rec2["hold"])
+        self.assertEqual(rec2["expires_ts"], T0 + 86400)
+        self.assertEqual(rec2["updated_ts"], T0 + 120)
+
+    def test_heartbeat_write_new_run_resets(self):
+        self.write(expires_ts=T0 + 100, workers=5)
+        rec = gov.do_heartbeat_write(self.store, self.RUN_B, now=T0 + 10)
+        self.assertEqual(rec["run_id"], self.RUN_B)
+        self.assertIsNone(rec["expires_ts"])
+        self.assertEqual(rec["workers"], 0)
+
+    def test_beat_publishes_heartbeat(self):
+        self.write(state="working", workers=2)
+        out = self.beat(now=T0 + 30)
+        self.assertTrue(out["beat"])
+        with open(self.store.heartbeat_path) as f:
+            hb = json.load(f)
+        self.assertEqual(hb["ts"], T0 + 30)
+        self.assertEqual(hb["run_id"], self.RUN_A)
+        self.assertEqual(hb["state"], "working")
+        self.assertEqual(hb["workers"], 2)
+        self.assertEqual(hb["state_updated_ts"], T0)
+        self.assertEqual(hb["beat_pid"], 4242)
+        read = gov.do_heartbeat_read(self.store, now=T0 + 60)
+        self.assertTrue(read["present"])
+        self.assertTrue(read["fresh"])
+
+    def test_beat_refuses_without_state_record(self):
+        out = self.beat()
+        self.assertFalse(out["beat"])
+        self.assertEqual(out["reason"], "no_state_record")
+
+    def test_beat_refuses_run_mismatch(self):
+        self.write()
+        out = self.beat(run=self.RUN_B)
+        self.assertFalse(out["beat"])
+        self.assertEqual(out["reason"], "state_run_mismatch")
+
+    def test_beat_refuses_when_superseded(self):
+        self.write()
+        self.assertTrue(self.beat(now=T0)["beat"])
+        gov.do_janitor_lease(self.store, "acquire", self.RUN_A, now=T0)
+        got = gov.do_janitor_lease(self.store, "acquire", self.RUN_B,
+                                   now=T0 + 1000)
+        self.assertTrue(got["acquired"])
+        out = self.beat(now=T0 + 1000)
+        self.assertFalse(out["beat"])
+        self.assertEqual(out["reason"], "superseded")
+
+    def test_beat_refuses_after_expiry(self):
+        self.write(expires_ts=T0 + 100)
+        self.assertTrue(self.beat(now=T0 + 50)["beat"])
+        out = self.beat(now=T0 + 101)
+        self.assertFalse(out["beat"])
+        self.assertEqual(out["reason"], "expired")
+
+    def test_heartbeat_read_absent_and_stale(self):
+        read = gov.do_heartbeat_read(self.store, now=T0)
+        self.assertFalse(read["present"])
+        self.assertTrue(read["stale"])
+        self.write()
+        self.beat(now=T0)
+        self.assertTrue(gov.do_heartbeat_read(self.store, now=T0 + 899)
+                        ["fresh"])
+        read = gov.do_heartbeat_read(self.store, now=T0 + 901)
+        self.assertTrue(read["stale"])
+        self.assertFalse(read["fresh"])
+        self.assertEqual(read["age_seconds"], 901)
+
+    # ----- lease -----
+
+    def test_lease_acquire_and_check(self):
+        out = gov.do_janitor_lease(self.store, "acquire", self.RUN_A, now=T0)
+        self.assertTrue(out["acquired"])
+        again = gov.do_janitor_lease(self.store, "acquire", self.RUN_A,
+                                     now=T0 + 5)
+        self.assertTrue(again["acquired"])
+        self.assertEqual(again["lease"]["acquired_ts"], T0)
+        self.assertTrue(gov.do_janitor_lease(
+            self.store, "check", self.RUN_A, now=T0 + 6)["owns"])
+        self.assertFalse(gov.do_janitor_lease(
+            self.store, "check", self.RUN_B, now=T0 + 6)["owns"])
+
+    def test_lease_refuses_while_holder_fresh(self):
+        self.write()
+        self.beat(now=T0)
+        gov.do_janitor_lease(self.store, "acquire", self.RUN_A, now=T0)
+        out = gov.do_janitor_lease(self.store, "acquire", self.RUN_B,
+                                   now=T0 + 60)
+        self.assertFalse(out["acquired"])
+        self.assertEqual(out["reason"], "holder_alive")
+
+    def test_lease_takeover_when_holder_stale(self):
+        self.write()
+        self.beat(now=T0)
+        gov.do_janitor_lease(self.store, "acquire", self.RUN_A, now=T0)
+        out = gov.do_janitor_lease(self.store, "acquire", self.RUN_B,
+                                   now=T0 + 1000)
+        self.assertTrue(out["acquired"])
+        self.assertEqual(out["took_over_from"], self.RUN_A)
+
+    def test_lease_takeover_when_holder_expired_but_heartbeat_fresh(self):
+        # Day rollover: the outgoing run's refresher may still beat
+        # inside its grace, but its recorded expiry has passed, so the
+        # incoming run takes the lease without waiting out staleness.
+        self.write(expires_ts=T0 + 100)
+        self.beat(now=T0)
+        gov.do_janitor_lease(self.store, "acquire", self.RUN_A, now=T0)
+        out = gov.do_janitor_lease(self.store, "acquire", self.RUN_B,
+                                   now=T0 + 150)
+        self.assertTrue(out["acquired"])
+
+    def test_lease_release_owner_only(self):
+        gov.do_janitor_lease(self.store, "acquire", self.RUN_A, now=T0)
+        out = gov.do_janitor_lease(self.store, "release", self.RUN_B, now=T0)
+        self.assertFalse(out["released"])
+        out = gov.do_janitor_lease(self.store, "release", self.RUN_A, now=T0)
+        self.assertTrue(out["released"])
+        self.assertIsNone(gov.do_janitor_lease(
+            self.store, "status", now=T0)["lease"])
+
+    # ----- takeover record -----
+
+    def test_takeover_guard_and_report_cycle(self):
+        read = gov.do_janitor_takeover(self.store, "read", now=T0)
+        self.assertIsNone(read["takeover"])
+        self.assertFalse(read["guard_active"])
+        out = gov.do_janitor_takeover(self.store, "record", now=T0,
+                                      previous_run_id=self.RUN_A)
+        self.assertTrue(out["recorded"])
+        read = gov.do_janitor_takeover(self.store, "read", now=T0 + 100)
+        self.assertTrue(read["guard_active"])
+        self.assertFalse(read["failed_replacement"])
+        read = gov.do_janitor_takeover(self.store, "read", now=T0 + 700)
+        self.assertTrue(read["guard_active"])
+        self.assertTrue(read["failed_replacement"])
+        marked = gov.do_janitor_takeover(self.store, "mark-reported",
+                                         now=T0 + 700)
+        self.assertTrue(marked["marked"])
+        read = gov.do_janitor_takeover(self.store, "read", now=T0 + 800)
+        self.assertFalse(read["failed_replacement"])
+        read = gov.do_janitor_takeover(self.store, "read", now=T0 + 1900)
+        self.assertFalse(read["guard_active"])
+
+    def test_takeover_mark_reported_without_record(self):
+        out = gov.do_janitor_takeover(self.store, "mark-reported", now=T0)
+        self.assertFalse(out["marked"])
+
+
+class TestJanitorV2Cli(unittest.TestCase):
+    def test_janitor_v2_cli_round_trip(self):
+        d = tempfile.mkdtemp(prefix="gov-jv2-cli-")
+        try:
+            shutil.copy(os.path.join(HERE, "limits.yaml"),
+                        os.path.join(d, "limits.yaml"))
+            script = os.path.join(HERE, "governor.py")
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, script, "--dir", d] + list(argv),
+                    capture_output=True, text=True, timeout=30)
+
+            r = run("heartbeat-read")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(json.loads(r.stdout)["present"])
+            r = run("heartbeat-write", "--run-id", "run-cli",
+                    "--state", "starting", "--workers", "0",
+                    "--expires-ts", "9999999999")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = run("janitor-lease", "--action", "acquire",
+                    "--run-id", "run-cli")
+            self.assertTrue(json.loads(r.stdout)["acquired"])
+            r = run("heartbeat-beat", "--run-id", "run-cli")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(json.loads(r.stdout)["beat"])
+            r = run("heartbeat-beat", "--run-id", "run-other")
+            self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+            self.assertFalse(json.loads(r.stdout)["beat"])
+            r = run("heartbeat-read")
+            self.assertTrue(json.loads(r.stdout)["fresh"])
+            r = run("janitor-takeover", "--action", "record",
+                    "--previous-run-id", "run-cli")
+            self.assertTrue(json.loads(r.stdout)["recorded"])
+            r = run("janitor-takeover", "--action", "read")
+            self.assertTrue(json.loads(r.stdout)["guard_active"])
+            r = run("janitor-lease", "--action", "check",
+                    "--run-id", "run-cli")
+            self.assertTrue(json.loads(r.stdout)["owns"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestBuildPriority(GovernorCase):
+    """Build-priority policy (Pete, Oct 22, 2026): every build-class
+    brief gets the low-priority wrapper requirement injected at enqueue
+    (limits.yaml build_priority: nice 19, ionice idle, via bgrun.sh), so
+    chat dispatch and verbatim janitor spawns alike carry it. Light
+    briefs are untouched, and injection never duplicates."""
+
+    def _brief_text(self, item_id):
+        rel = self.items()[item_id]["brief"]
+        with open(os.path.join(self.dir, rel)) as f:
+            return f.read()
+
+    def test_build_brief_gets_priority_block(self):
+        iid = self.enqueue("compile it", resource="build",
+                           brief_text="# compile it\n\ndo the build\n")["id"]
+        text = self._brief_text(iid)
+        self.assertIn(gov.BUILD_PRIORITY_MARKER, text)
+        self.assertIn("bgrun.sh", text)
+        self.assertIn("nice 19", text)
+        self.assertTrue(text.startswith("# compile it"))
+
+    def test_light_brief_untouched(self):
+        iid = self.enqueue("read things", resource="light",
+                           brief_text="# read things\n")["id"]
+        self.assertNotIn(gov.BUILD_PRIORITY_MARKER, self._brief_text(iid))
+
+    def test_injection_not_duplicated(self):
+        body = "# b\n\n%s\n\nalready here\n" % gov.BUILD_PRIORITY_MARKER
+        iid = self.enqueue("b", resource="build", brief_text=body)["id"]
+        text = self._brief_text(iid)
+        self.assertEqual(text.count(gov.BUILD_PRIORITY_MARKER), 1)
+        self.assertEqual(text.count("## Governor build priority"), 0)
+
+    def test_build_brief_file_also_injected(self):
+        src = os.path.join(self.dir, "src-brief.md")
+        with open(src, "w") as f:
+            f.write("# from file\n")
+        iid = self.enqueue("b", resource="build", brief_file=src)["id"]
+        self.assertIn(gov.BUILD_PRIORITY_MARKER, self._brief_text(iid))
+
+
+class TestConstrainedFix(GovernorCase):
+    """Constrained-fix fast path (Pete, Oct 22, 2026): enqueue
+    --constrained records the classification on the item and injects the
+    fast-path block (local lint only; full gates on Prometheus via
+    gates_dispatch.py) into the stored brief, so verbatim spawns on
+    every path carry it. Non-constrained briefs are untouched; the flag
+    refuses fan-out bundles and a limits.yaml-disabled fast path."""
+
+    def _brief_text(self, item_id):
+        rel = self.items()[item_id]["brief"]
+        with open(os.path.join(self.dir, rel)) as f:
+            return f.read()
+
+    def test_constrained_brief_gets_block_and_flag(self):
+        iid = self.enqueue("fix the tile", resource="light",
+                           brief_text="# fix the tile\n",
+                           constrained=True)["id"]
+        text = self._brief_text(iid)
+        self.assertIn(gov.CONSTRAINED_MARKER, text)
+        self.assertIn("gates_dispatch.py", text)
+        self.assertIn("LINT ONLY", text)
+        self.assertTrue(self.items()[iid]["constrained"])
+
+    def test_unconstrained_brief_untouched(self):
+        iid = self.enqueue("plain work", resource="light",
+                           brief_text="# plain\n")["id"]
+        self.assertNotIn(gov.CONSTRAINED_MARKER, self._brief_text(iid))
+        self.assertFalse(self.items()[iid]["constrained"])
+
+    def test_constrained_build_gets_both_blocks(self):
+        iid = self.enqueue("small rust fix", resource="build",
+                           brief_text="# small rust fix\n",
+                           constrained=True)["id"]
+        text = self._brief_text(iid)
+        self.assertIn(gov.BUILD_PRIORITY_MARKER, text)
+        self.assertIn(gov.CONSTRAINED_MARKER, text)
+
+    def test_constrained_brief_file_also_injected(self):
+        src = os.path.join(self.dir, "src-brief.md")
+        with open(src, "w") as f:
+            f.write("# from file\n")
+        iid = self.enqueue("b", resource="light", brief_file=src,
+                           constrained=True)["id"]
+        self.assertIn(gov.CONSTRAINED_MARKER, self._brief_text(iid))
+
+    def test_injection_not_duplicated(self):
+        body = "# b\n\n%s\n\nalready here\n" % gov.CONSTRAINED_MARKER
+        iid = self.enqueue("b", resource="light", brief_text=body,
+                           constrained=True)["id"]
+        text = self._brief_text(iid)
+        self.assertEqual(text.count(gov.CONSTRAINED_MARKER), 1)
+        self.assertEqual(text.count("## Governor constrained-fix"), 0)
+
+    def test_constrained_fanout_refused(self):
+        with self.assertRaises(gov.GovernorError):
+            self.enqueue("bundle", brief_text="# b\n", constrained=True,
+                         fanout=2)
+
+    def test_constrained_disabled_refused(self):
+        self.store.limits["constrained_fix"] = {"enabled": False}
+        with self.assertRaises(gov.GovernorError):
+            self.enqueue("b", brief_text="# b\n", constrained=True)
+
+
+class TestUrgentWork(GovernorCase):
+    """Urgent-work category (Pete, Oct 23, 2026): a dedicated pool of
+    urgent slots (budgets.urgent_slots; the fixture inherits the live
+    value 2). Only the four qualifying categories may carry the mark.
+    Urgent items admit against the urgent pool only — bypassing the
+    build/light/total caps and the load circuit breaker — resolve
+    first in a mixed pass, and never lend their slots to non-urgent
+    work. Urgent occupancy instead limits NEW build admissions
+    (capacity = build slots - active urgent items, grandfathering
+    running builds) and never limits light admissions."""
+
+    def _fill_normal_budgets(self):
+        """Admit and start 1 build + 4 light non-urgent items: every
+        normal budget in the fixture (build 1, light 4, total 5) is
+        fully consumed. Returns the worker ids."""
+        b = self.enqueue("the build", resource="build")["id"]
+        lights = [self.enqueue("light %d" % i)["id"] for i in range(4)]
+        out = self.admit()
+        self.assertEqual(len(out["admitted"]), 5)
+        workers = []
+        for iid in out["admitted"]:
+            gov.do_started(self.store, iid, "w-" + iid, now=T0)
+            workers.append("w-" + iid)
+        return workers
+
+    def _restore_build_slots(self, n):
+        # The fixture pins build_slots to 1; the limiter cases are
+        # specified against Pete's build limit of 2, so restore it and
+        # reload the store (the lock-contention test's rewrite
+        # pattern).
+        path = os.path.join(self.dir, "limits.yaml")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace("build_slots: 1",
+                                 "build_slots: %d" % n))
+        self.store = gov.Store(self.dir)
+
+    def test_urgent_admits_with_build_and_light_full(self):
+        workers = self._fill_normal_budgets()
+        u = self.enqueue("urgent fix", resource="build",
+                         urgent="broken-build", now=T0 + 1)["id"]
+        out = self.admit(snapshot=running_snapshot(*workers), now=T0 + 2)
+        self.assertEqual(out["admitted"], [u])
+        self.assertEqual(out["urgent_admitted"], [u])
+        self.assertEqual(self.items()[u]["state"], "admitted")
+
+    def test_urgent_admits_under_tripped_circuit_breaker(self):
+        n = self.enqueue("normal work")["id"]
+        u = self.enqueue("urgent fix", urgent="security", now=T0 + 1)["id"]
+        out = self.admit(now=T0 + 2, load1=13.0)  # fixture breaker: 12.0
+        self.assertTrue(out["circuit_breaker"])
+        self.assertEqual(out["admitted"], [u])
+        self.assertEqual(self.items()[n]["state"], "queued")
+
+    def test_third_urgent_waits_for_a_slot(self):
+        u1 = self.enqueue("urgent one", urgent="broken-build")["id"]
+        u2 = self.enqueue("urgent two", urgent="user-urgent",
+                          now=T0 + 1)["id"]
+        out = self.admit(now=T0 + 2)
+        self.assertEqual(out["admitted"], [u1, u2])
+        u3 = self.enqueue("urgent three", urgent="security",
+                          now=T0 + 3)["id"]
+        out = self.admit(now=T0 + 4)
+        self.assertEqual(out["admitted"], [])  # both urgent slots held
+        gov.do_started(self.store, u1, "w-u1", now=T0 + 4)
+        gov.do_started(self.store, u2, "w-u2", now=T0 + 4)
+        out = self.admit(snapshot=running_snapshot("w-u1", "w-u2"),
+                         now=T0 + 5)
+        self.assertEqual(out["admitted"], [])  # running holds them too
+        gov.do_close(self.store, u1, "done", now=T0 + 6)
+        out = self.admit(snapshot=running_snapshot("w-u2"), now=T0 + 7)
+        self.assertEqual(out["admitted"], [u3])
+
+    def test_nonurgent_never_consumes_urgent_capacity(self):
+        workers = self._fill_normal_budgets()
+        n = self.enqueue("normal extra", now=T0 + 1)["id"]
+        u = self.enqueue("urgent extra", urgent="human-waiting",
+                         now=T0 + 2)["id"]
+        out = self.admit(snapshot=running_snapshot(*workers), now=T0 + 3)
+        # The urgent pool has room; the non-urgent item cannot use it.
+        self.assertEqual(out["admitted"], [u])
+        self.assertEqual(self.items()[n]["state"], "queued")
+        gov.do_started(self.store, u, "w-u", now=T0 + 3)
+        gov.do_close(self.store, u, "done", now=T0 + 4)
+        out = self.admit(snapshot=running_snapshot(*workers), now=T0 + 5)
+        self.assertEqual(out["admitted"], [])  # normal caps still bind
+
+    def test_urgent_resolves_before_nonurgent_in_mixed_pass(self):
+        n = self.enqueue("fresh p2", cls="P2")["id"]
+        u = self.enqueue("older urgent", cls="P4", urgent="user-urgent",
+                         now=T0 + 1)["id"]
+        out = self.admit(now=T0 + 2)
+        self.assertEqual(out["admitted"], [u, n])
+
+    def test_urgent_category_round_trips_enqueue_to_status(self):
+        iid = self.enqueue("fix the heat", urgent="human-waiting")["id"]
+        self.assertEqual(self.items()[iid]["urgent"], "human-waiting")
+        plain = self.enqueue("plain work")["id"]
+        self.assertIsNone(self.items()[plain].get("urgent"))
+        text = gov.status_text(self.store, now=T0, load1=1.0)
+        self.assertIn("urgent 2", text)  # the pool size in the limits line
+        self.assertIn("URGENT:human-waiting", text)  # queued line marker
+        self.store.rebuild()
+        self.assertEqual(self.items()[iid]["urgent"], "human-waiting")
+
+    def test_invalid_urgent_category_refused(self):
+        with self.assertRaises(gov.GovernorError):
+            self.enqueue("not qualifying", urgent="whenever")
+
+    def test_urgent_fanout_refused(self):
+        with self.assertRaises(gov.GovernorError):
+            self.enqueue("bundle", urgent="security", fanout=2)
+
+    def test_limiter_one_urgent_caps_new_builds_at_one(self):
+        self._restore_build_slots(2)
+        u = self.enqueue("urgent repair", urgent="human-waiting")["id"]
+        out = self.admit()
+        self.assertEqual(out["admitted"], [u])
+        gov.do_started(self.store, u, "w-u", now=T0)
+        b1 = self.enqueue("build one", resource="build", now=T0 + 1)["id"]
+        b2 = self.enqueue("build two", resource="build", now=T0 + 2)["id"]
+        out = self.admit(snapshot=running_snapshot("w-u"), now=T0 + 3)
+        self.assertEqual(out["admitted"], [b1])
+        self.assertEqual(self.items()[b2]["state"], "queued")
+
+    def test_limiter_two_urgent_block_new_builds_light_unaffected(self):
+        self._restore_build_slots(2)
+        u1 = self.enqueue("urgent one", urgent="broken-build")["id"]
+        u2 = self.enqueue("urgent two", resource="build",
+                          urgent="security", now=T0 + 1)["id"]
+        out = self.admit(now=T0 + 2)
+        self.assertEqual(out["admitted"], [u1, u2])
+        gov.do_started(self.store, u1, "w-u1", now=T0 + 2)
+        gov.do_started(self.store, u2, "w-u2", now=T0 + 2)
+        b = self.enqueue("a build", resource="build", now=T0 + 3)["id"]
+        lite = self.enqueue("a light", now=T0 + 4)["id"]
+        out = self.admit(snapshot=running_snapshot("w-u1", "w-u2"),
+                         now=T0 + 5)
+        self.assertEqual(out["admitted"], [lite])  # build blocked, light fine
+        self.assertEqual(self.items()[b]["state"], "queued")
+
+    def test_limiter_restores_when_urgent_completes(self):
+        self._restore_build_slots(2)
+        u = self.enqueue("urgent repair", urgent="broken-build")["id"]
+        self.admit()
+        gov.do_started(self.store, u, "w-u", now=T0)
+        b1 = self.enqueue("build one", resource="build", now=T0 + 1)["id"]
+        b2 = self.enqueue("build two", resource="build", now=T0 + 2)["id"]
+        out = self.admit(snapshot=running_snapshot("w-u"), now=T0 + 3)
+        self.assertEqual(out["admitted"], [b1])
+        gov.do_started(self.store, b1, "w-b1", now=T0 + 3)
+        gov.do_close(self.store, u, "done", now=T0 + 4)
+        out = self.admit(snapshot=running_snapshot("w-b1"), now=T0 + 5)
+        self.assertEqual(out["admitted"], [b2])  # intake restored
+
+    def test_limiter_grandfathers_running_builds(self):
+        self._restore_build_slots(2)
+        b1 = self.enqueue("build one", resource="build")["id"]
+        b2 = self.enqueue("build two", resource="build",
+                          now=T0 + 1)["id"]
+        out = self.admit(now=T0 + 2)
+        self.assertEqual(out["admitted"], [b1, b2])
+        gov.do_started(self.store, b1, "w-b1", now=T0 + 2)
+        gov.do_started(self.store, b2, "w-b2", now=T0 + 2)
+        u = self.enqueue("urgent arrival", urgent="user-urgent",
+                         now=T0 + 3)["id"]
+        out = self.admit(snapshot=running_snapshot("w-b1", "w-b2"),
+                         now=T0 + 4)
+        self.assertEqual(out["admitted"], [u])  # urgent pool admits it
+        gov.do_started(self.store, u, "w-u", now=T0 + 4)
+        # Neither running build is halted or preempted.
+        self.assertEqual(self.items()[b1]["state"], "running")
+        self.assertEqual(self.items()[b2]["state"], "running")
+        b3 = self.enqueue("build three", resource="build",
+                          now=T0 + 5)["id"]
+        snap = running_snapshot("w-b1", "w-b2", "w-u")
+        out = self.admit(snapshot=snap, now=T0 + 6)
+        self.assertEqual(out["admitted"], [])  # 2 running >= cap 1
+        gov.do_close(self.store, b1, "done", now=T0 + 7)
+        out = self.admit(snapshot=running_snapshot("w-b2", "w-u"),
+                         now=T0 + 8)
+        self.assertEqual(out["admitted"], [])  # 1 running, cap 1: not below
+        gov.do_close(self.store, b2, "done", now=T0 + 9)
+        out = self.admit(snapshot=running_snapshot("w-u"), now=T0 + 10)
+        self.assertEqual(out["admitted"], [b3])  # below cap: intake resumes
+
+    def test_janitor_snapshot_pass_admits_urgent(self):
+        # The janitor path end to end: snapshot derived from governor
+        # state + /proc evidence only (build_janitor_snapshot — the
+        # janitor never sees a chat-supplied snapshot), then the same
+        # do_admit entry point the janitor's admit call runs.
+        workers = self._fill_normal_budgets()
+        u = self.enqueue("urgent fix", resource="build",
+                         urgent="broken-build", now=T0 + 1)["id"]
+        snap = gov.build_janitor_snapshot(self.store, now=T0 + 2)
+        self.assertEqual(len(snap["agents"]), 5)  # young workers protected
+        out = gov.do_admit(self.store, snap, now=T0 + 2, load1=1.0)
+        self.assertEqual(out["admitted"], [u])
+        self.assertEqual(out["urgent_admitted"], [u])
+
+    def test_urgent_cli_round_trip(self):
+        d = tempfile.mkdtemp(prefix="gov-cli-urgent-")
+        try:
+            shutil.copy(os.path.join(HERE, "limits.yaml"),
+                        os.path.join(d, "limits.yaml"))
+            env = dict(os.environ, GOVERNOR_LOAD1="1.0")
+            script = os.path.join(HERE, "governor.py")
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, script, "--dir", d] + list(argv),
+                    capture_output=True, text=True, env=env, timeout=30)
+
+            r = run("enqueue", "--title", "cli urgent fix",
+                    "--resource", "build", "--urgent", "broken-build",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# cli urgent fix\n\nFix the broken "
+                                    "build, then report back.\n")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            iid = json.loads(r.stdout)["id"]
+            with open(os.path.join(d, "state.json")) as f:
+                item = json.load(f)["items"][iid]
+            self.assertEqual(item["urgent"], "broken-build")
+            r = run("status")
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("URGENT:broken-build", r.stdout)
+            self.assertIn("urgent 2", r.stdout)
+            r = run("enqueue", "--title", "not qualifying",
+                    "--urgent", "whenever",
+                    "--owner-chat-id", "test-chat",
+                    "--brief-text", "# not qualifying\n\nDo the work.\n")
+            self.assertNotEqual(r.returncode, 0)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestCircuitBreakerAndSanity(GovernorCase):
+    """Oct 24, 2026: placeholder-brief root-cause fix, pre-admission
+    sanity check, no-progress circuit breaker, bundle-parent terminal
+    cleanup. Incident shape: health-folder bundle parent ...9105 done
+    while its 6 children (103-byte placeholder briefs, attempts 51)
+    cycled queued->admitted for ~6 hours holding 6 of 9 light slots."""
+
+    REAL_BRIEF = ("# real work\n\nInvestigate the thing, fix it, and "
+                  "report back with evidence.\n")
+
+    def _breaker_events(self, item_id):
+        return [ev for ev in self.store.read_events()
+                if ev.get("event") == "circuit_breaker"
+                and ev.get("item", {}).get("id") == item_id]
+
+    def test_fanout_children_are_reservations_sharing_parent_brief(self):
+        src = os.path.join(self.dir, "src-brief.md")
+        with open(src, "w") as f:
+            f.write(self.REAL_BRIEF)
+        res = self.enqueue("bundle via file", brief_file=src, fanout=3)
+        parent = self.items()[res["id"]]
+        with open(os.path.join(self.dir, parent["brief"])) as f:
+            parent_text = f.read()
+        self.assertEqual(parent_text, self.REAL_BRIEF)
+        for child_id in res["children"]:
+            child = self.items()[child_id]
+            self.assertTrue(child["reservation"])
+            self.assertFalse(child["executable"])
+            # Shares the parent's brief by reference; no child brief
+            # file was written, and nothing contains the placeholder.
+            self.assertEqual(child["brief"], parent["brief"])
+            self.assertFalse(os.path.exists(os.path.join(
+                self.dir, "briefs", child_id + ".md")))
+            self.assertNotIn(gov.PLACEHOLDER_MARKER, parent_text)
+        out = self.admit()
+        self.assertEqual(out["admitted"], [res["id"]])
+
+    def test_enqueue_without_brief_refused(self):
+        with self.assertRaises(gov.GovernorError) as ctx:
+            gov.do_enqueue(self.store, "no brief job",
+                           owner_chat_id="test-chat", now=T0)
+        self.assertIn("requires a brief", str(ctx.exception))
+        self.assertEqual(self.items(), {})
+        # The explicit opt-in still works and is flagged, never silent.
+        out = gov.do_enqueue(self.store, "explicit placeholder",
+                             owner_chat_id="test-chat", now=T0,
+                             allow_no_brief=True)
+        item = self.items()[out["id"]]
+        self.assertTrue(item["brief_placeholder"])
+        with open(os.path.join(self.dir, item["brief"])) as f:
+            text = f.read()
+        self.assertIn(gov.PLACEHOLDER_MARKER, text)
+
+    def test_sanity_placeholder_strikes_then_breaker_parks(self):
+        out = gov.do_enqueue(self.store, "placeholder job",
+                             owner_chat_id="test-chat", now=T0,
+                             allow_no_brief=True)
+        iid = out["id"]
+        for cycle in range(1, 5):
+            res = self.admit(now=T0 + cycle)
+            self.assertEqual(res["admitted"], [])
+            self.assertEqual(res["sanity_failed"][0]["id"], iid)
+            self.assertEqual(res["sanity_failed"][0]["reason"],
+                             "placeholder brief")
+            self.assertEqual(res["circuit_breaker_tripped"], [])
+            self.assertEqual(self.items()[iid]["state"], "queued")
+            self.assertEqual(self.items()[iid]["no_progress_strikes"],
+                             cycle)
+            self.assertEqual(self.items()[iid]["last_sanity_error"],
+                             "placeholder brief")
+        res = self.admit(now=T0 + 5)
+        self.assertEqual(res["circuit_breaker_tripped"], [iid])
+        item = self.items()[iid]
+        self.assertEqual(item["state"], "failed")
+        self.assertEqual(item["last_error"],
+                         "sanity-check: placeholder brief")
+        # Parked: later passes neither re-examine nor re-trip it, and
+        # exactly one breaker event exists for the item.
+        res = self.admit(now=T0 + 6)
+        self.assertEqual(res["sanity_failed"], [])
+        self.assertEqual(res["circuit_breaker_tripped"], [])
+        self.assertEqual(len(self._breaker_events(iid)), 1)
+
+    def test_sanity_check_reasons(self):
+        iid = self.enqueue("will lose brief")["id"]
+        os.unlink(os.path.join(self.dir, self.items()[iid]["brief"]))
+        self.assertEqual(gov.sanity_check(self.store, self.items()[iid]),
+                         "brief missing or unreadable")
+        iid2 = self.enqueue("will lose owner")["id"]
+        self.items()[iid2]["owner_chat_id"] = None
+        self.items()[iid2]["owner_chat_name"] = None
+        self.assertEqual(gov.sanity_check(self.store, self.items()[iid2]),
+                         "missing owner")
+        iid3 = self.enqueue("tiny brief", brief_text="# only a title\n",
+                            )["id"]
+        self.assertIsNotNone(gov.sanity_check(self.store,
+                                              self.items()[iid3]))
+
+    def test_breaker_trips_on_stale_cycles_without_start(self):
+        iid = self.enqueue("never picked up")["id"]
+        self.admit()  # admitted at T0, never started
+        tripped_at = None
+        for cycle in range(1, 8):
+            res = self.admit(now=T0 + cycle * 600)
+            if res["circuit_breaker_tripped"]:
+                tripped_at = cycle
+                break
+            self.assertIn(iid, res["requeued"])
+            self.assertIn(iid, res["admitted"])  # cycled again
+        self.assertEqual(tripped_at, 5)
+        item = self.items()[iid]
+        self.assertEqual(item["state"], "failed")
+        self.assertEqual(item["last_error"],
+                         "circuit-breaker: no progress after 5 cycles")
+        self.assertEqual(len(self._breaker_events(iid)), 1)
+        res = self.admit(now=T0 + 99 * 600)
+        self.assertEqual(res["admitted"], [])
+        self.assertEqual(res["requeued"], [])
+
+    def test_repeated_worker_failures_trip_breaker(self):
+        iid = self.enqueue("flaky worker job")["id"]
+        for cycle in range(5):
+            now = T0 + cycle * 1000
+            out = self.admit(now=now)
+            self.assertIn(iid, out["admitted"])
+            gov.do_started(self.store, iid, "w-%d" % cycle, now=now)
+            snap = {"agents": [{"agent_id": "w-%d" % cycle,
+                                "status": "failed"}],
+                    "cron_active": []}
+            res = self.admit(snapshot=snap, now=now + 10)
+            if cycle < 4:
+                self.assertEqual(res["interrupted"], [iid])
+                self.assertEqual(self.items()[iid]["state"],
+                                 "interrupted")
+                # Isolate the breaker from the DESIGN S10 attempt cap.
+                gov.do_requeue_interrupted(self.store, now=now + 20,
+                                           max_attempts=99)
+                self.assertEqual(self.items()[iid]["state"], "queued")
+            else:
+                self.assertEqual(res["circuit_breaker_tripped"], [iid])
+                self.assertEqual(self.items()[iid]["state"], "failed")
+                self.assertEqual(
+                    self.items()[iid]["last_error"],
+                    "circuit-breaker: no progress after 5 cycles")
+
+    def test_breaker_never_trips_checkpoint_protected_worker(self):
+        iid = self.enqueue("long job", tracker_ref=72)["id"]
+        self.admit()
+        gov.do_started(self.store, iid, "w-long", now=T0)
+        for k in range(1, 7):
+            now = T0 + k * 3600  # hours past the absent-worker TTL
+            checkpoints = {iid: {"ts": now, "tracker_id": 72,
+                                 "state": "working"}}
+            snap = gov.build_janitor_snapshot(
+                self.store, now=now, checkpoints=checkpoints)
+            self.assertEqual(snap["agents"],
+                             [{"agent_id": "w-long", "status": "running"}])
+            self.admit(snapshot=snap, now=now)
+            item = self.items()[iid]
+            self.assertEqual(item["state"], "running")
+            self.assertEqual(item["no_progress_strikes"], 0)
+        # A bare snapshot carrying the checkpoints map protects it too.
+        now = T0 + 10 * 3600
+        snap = {"agents": [], "cron_active": [],
+                "checkpoints": {iid: {"ts": now, "tracker_id": 72,
+                                      "state": "working"}}}
+        self.admit(snapshot=snap, now=now)
+        self.assertEqual(self.items()[iid]["state"], "running")
+
+    def test_starting_resets_strikes(self):
+        iid = self.enqueue("slow to pick up")["id"]
+        self.admit()
+        self.admit(now=T0 + 600)   # stale cycle 1 (requeued+readmitted)
+        out = self.admit(now=T0 + 1200)  # stale cycle 2
+        self.assertIn(iid, out["admitted"])
+        self.assertEqual(self.items()[iid]["no_progress_strikes"], 2)
+        gov.do_started(self.store, iid, "w-slow", now=T0 + 1200)
+        self.assertEqual(self.items()[iid]["no_progress_strikes"], 0)
+
+    def test_bundle_parent_terminal_closes_children(self):
+        src = os.path.join(self.dir, "bundle-brief.md")
+        with open(src, "w") as f:
+            f.write(self.REAL_BRIEF)
+        res = self.enqueue("incident shaped bundle", brief_file=src,
+                           fanout=6)
+        self.admit()
+        gov.do_started(self.store, res["id"], "w-coord", now=T0)
+        gov.do_close(self.store, res["id"], "done", now=T0 + 60)
+        for child in res["children"]:
+            self.assertEqual(self.items()[child]["state"], "done")
+        u = gov.usage(self.items(), EMPTY, self.store.limits)
+        self.assertEqual(u["total"], 0)  # all slots freed
+        res2 = self.enqueue("failing bundle", brief_file=src, fanout=2,
+                            now=T0 + 100)
+        self.admit(now=T0 + 100)
+        gov.do_started(self.store, res2["id"], "w-coord2", now=T0 + 100)
+        gov.do_close(self.store, res2["id"], "failed", error="boom",
+                     now=T0 + 160)
+        for child in res2["children"]:
+            item = self.items()[child]
+            self.assertEqual(item["state"], "failed")
+            self.assertEqual(item["last_error"],
+                             "bundle parent failed")
+
+    def test_orphaned_children_closed_by_next_admit(self):
+        # The pre-fix incident state, hand-built: a parent closed
+        # done outside do_close, children still queued. The next
+        # admission pass must close them instead of cycling them.
+        res = self.enqueue("pre-orphaned bundle", fanout=3)
+        parent = self.items()[res["id"]]
+        parent["state"] = "done"
+        parent["finished_at"] = T0
+        self.store.save_state()
+        self.admit(now=T0 + 10)
+        for child in res["children"]:
+            self.assertEqual(self.items()[child]["state"], "done")
+
+
+class TestCircuitBreakerCli(unittest.TestCase):
+    def test_cli_briefless_enqueue_refused_allow_no_brief_works(self):
+        d = tempfile.mkdtemp(prefix="gov-breaker-cli-")
+        try:
+            shutil.copy(os.path.join(HERE, "limits.yaml"),
+                        os.path.join(d, "limits.yaml"))
+            script = os.path.join(HERE, "governor.py")
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, script, "--dir", d] + list(argv),
+                    capture_output=True, text=True, timeout=30)
+
+            r = run("enqueue", "--title", "no brief cli",
+                    "--owner-chat-id", "test-chat")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("requires a brief",
+                          json.loads(r.stdout)["detail"])
+            r = run("enqueue", "--title", "flagged placeholder cli",
+                    "--owner-chat-id", "test-chat", "--allow-no-brief")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            iid = json.loads(r.stdout)["id"]
+            with open(os.path.join(d, "state.json")) as f:
+                item = json.load(f)["items"][iid]
+            self.assertTrue(item["brief_placeholder"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRemoteBuild(GovernorCase):
+    def setUp(self):
+        super().setUp()
+        self.store.limits["remote_build"] = {
+            "capacity": 2, "placement_policy": "remote_first",
+            "host_name": "prometheus", "host_address": "100.102.115.106",
+            "host_user": "Peter", "available": True, "stale_minutes": 15,
+            "worktree_root": r"C:\Users\Peter\Source\.muse-worktrees",
+            "artifact_root": r"C:\Users\Peter\Source\.muse-artifacts"}
+
+    def test_remote_first_separate_budget_and_slot_release(self):
+        ids = [self.enqueue("remote build %d" % i, resource="build")["id"]
+               for i in range(3)]
+        out = self.admit()
+        # 2 remote slots + 1 local build slot, all admitted.
+        self.assertEqual(len(out["admitted"]), 3)
+        places = [out["placements"][i]["placement"] for i in ids]
+        self.assertEqual(places, ["remote", "remote", "local"])
+        self.assertEqual(out["remote_build"]["used"], 2)
+        self.assertEqual(out["remote_build"]["free"], 0)
+        gov.do_close(self.store, ids[0], "done", now=T0 + 10)
+        self.assertIsNone(self.items()[ids[0]]["remote_slot"])
+        self.assertEqual(gov.remote_status(self.store)["free"], 1)
+
+    def test_local_first_and_per_job_override(self):
+        a = self.enqueue("local first", resource="build",
+                         placement_policy="local_first")["id"]
+        b = self.enqueue("remote only", resource="build",
+                         placement_policy="remote_only")["id"]
+        out = self.admit()
+        self.assertEqual(out["placements"][a]["placement"], "local")
+        self.assertEqual(out["placements"][b]["placement"], "remote")
+
+    def test_remote_unavailable_fallback_and_remote_only_waits(self):
+        a = self.enqueue("fallback", resource="build")["id"]
+        b = self.enqueue("remote only waits", resource="build",
+                         placement_policy="remote_only")["id"]
+        snap = {"agents": [], "cron_active": [],
+                "remote_build": {"available": False}}
+        out = self.admit(snapshot=snap)
+        self.assertEqual(out["admitted"], [a])
+        self.assertEqual(out["placements"][a]["placement"], "local")
+        self.assertEqual(self.items()[b]["state"], "queued")
+
+    def test_global_policy_selector_and_heartbeat(self):
+        gov.do_set_placement_policy(self.store, "local_only", now=T0)
+        a = self.enqueue("policy build", resource="build")["id"]
+        out = self.admit()
+        self.assertEqual(out["placements"][a]["placement"], "local")
+        gov.do_set_placement_policy(self.store, "remote_only", now=T0)
+        b = self.enqueue("heartbeat build", resource="build")["id"]
+        out = self.admit(now=T0 + 1)
+        self.assertEqual(out["placements"][b]["placement"], "remote")
+        hb = gov.do_remote_heartbeat(self.store, b, "compiling", now=T0 + 2)
+        self.assertEqual(hb["remote_slot"], 1)
+        rs = gov.remote_status(self.store, now=T0 + 2)
+        self.assertEqual(rs["slots"][0]["checkpoint_state"], "compiling")
+        self.assertFalse(rs["slots"][0]["stale"])

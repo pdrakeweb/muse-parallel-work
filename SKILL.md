@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.2.5"
+version: "0.3.0"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -52,6 +52,11 @@ description: >
   test harness stays inside it. The pool rule rides in the brief-lint fix
   block, the AGENTS.md template, and the install checklist, because a
   rule that lives only in memory does not reach dispatched workers.
+  Version 0.3.0 adds SSH remote build slots: a separate
+  remote_build budget (example 10 slots on a build host), tiered
+  placement policy remote_first/local_first/remote_only/local_only,
+  per-job override, local fallback, slot heartbeat/stale reporting,
+  and clickable governor-artifact detail.
   Includes the AGENTS.md template that teaches agents the rules, plus a
   templates pack (janitor cron body, refill cron body, install
   checklist).
@@ -913,3 +918,42 @@ The full sequence, with verification at each step, is
 | `templates/install-checklist.md` | The combined install checklist: governor → tracker → refill → janitor, with verification steps. |
 | `examples/example-brief.md` | A self-contained item brief, as written at enqueue. |
 | `VERSION` | Skill version. |
+
+
+## SSH remote build slots and tiered placement
+
+Remote builds are a separate budget from local build-heavy slots.
+Configure `remote_build` in `limits.yaml`: `capacity` (N slots,
+example 10), `placement_policy`, host name/address/user,
+`available`, `stale_minutes`, `worktree_root`, and `artifact_root`.
+No secrets in limits or state; SSH keys stay in the SSH client config.
+
+Placement policy, global default plus per-job override:
+
+| Policy | Admission |
+|---|---|
+| `remote_first` | Remote slot if host available and capacity free; otherwise local build slot |
+| `local_first` | Local build slot first; otherwise remote |
+| `remote_only` | Wait for remote; never local |
+| `local_only` | Never remote |
+
+Default `remote_first` for remote-suitable builds. Whenever the
+remote host is unavailable or full, fallback follows policy; that is
+the local-build rule. Set global policy with
+`governor.py set-placement-policy --policy local_first`; override one
+job with `enqueue --placement-policy remote_only`. Admission snapshot
+may carry `remote_build: {available: false, detail: "..."}` from a
+fresh SSH health check; that overrides limits availability for the pass.
+
+Remote admission assigns the lowest free slot, records host, slot,
+worktree (`<worktree_root>/<repo-slug>/<item-id>`), artifact dir, and
+log path on the item, and returns `placements` plus `remote_build`
+used/free/slots in the admit result. Remote-placed builds do not
+consume local build or total-worker slots. Slot releases on
+done/fail/interrupted/stale reservation. Workers heartbeat with
+`governor.py remote-heartbeat --id <id> --state compiling`;
+`governor.py remote-status` reports capacity, used/free, policy,
+host health, and per-slot job/worktree/artifact/log/checkpoint/stale
+detail for clickable artifact views. Canonical source clones stay
+untouched; remote work happens in per-job worktrees, outputs in
+per-job artifact dirs, shared caches only where safe.

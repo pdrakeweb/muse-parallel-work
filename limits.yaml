@@ -53,3 +53,17 @@ metrics:
 gates:
   janitor_cron_active: false
   interim_cap_in_force: true
+remote_build:
+  # SSH remote build slots: separate budget from local build_slots.
+  # Example capacity 10. Set available true only after SSH host works;
+  # admission snapshot remote_build.available overrides per pass.
+  # Placement: remote_first | local_first | remote_only | local_only.
+  capacity: 10
+  placement_policy: remote_first
+  host_name: prometheus
+  host_address: 100.102.115.106
+  host_user: Peter
+  available: false
+  stale_minutes: 15
+  worktree_root: C:\Users\Peter\Source\.muse-worktrees
+  artifact_root: C:\Users\Peter\Source\.muse-artifacts

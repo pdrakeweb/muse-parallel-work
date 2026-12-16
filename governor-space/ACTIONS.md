@@ -120,3 +120,13 @@ All fields required.
 | `janitorCronActive` / `interimCapInForce` | Janitor and interim-cap flags |
 | `urgentQueued` | Urgent-lane items waiting |
 | `stateUpdatedAt` / `fetchedAtMs` | Freshness timestamps |
+
+## Remote build actions (v0.3.0)
+
+| Action | Mutates | Purpose |
+|---|---|---|
+| `setPlacementPolicy` | Yes | Persist global placement policy: remote_first, local_first, remote_only, local_only |
+
+`getSnapshot` includes `remoteBuild` used/free/capacity, host health,
+policy, and per-slot clickable detail. `enqueueItem` accepts optional
+`placementPolicy` per-job override.

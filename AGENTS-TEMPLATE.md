@@ -254,3 +254,15 @@ file-based rendering instead of prompting for a new port. Build the
 pool once: spawn one listener per port, user approves each with
 "Always allow", verify all respond, tear down. The rule is injected
 into dispatched briefs by brief lint; memory alone does not enforce it.
+
+
+## SSH remote build slots
+
+`remote_build` in limits.yaml is a separate N-slot budget (example
+10) for SSH build hosts. Tiered placement policy:
+`remote_first` (default, local fallback when remote unavailable/full),
+`local_first`, `remote_only`, `local_only`. Global selector:
+`governor.py set-placement-policy --policy <policy>`; per-job:
+`enqueue --placement-policy <policy>`. Status/detail:
+`governor.py remote-status`. Remote work uses per-job worktrees and
+artifact dirs; canonical clones stay untouched.

@@ -94,3 +94,13 @@ catalog `construction_status: failed` contradicting `ok:true` build/audit
 records. The v2 full-control edit was requested after that inspection;
 confirm in the live space that the scaffold, the label, and the catalog
 status are resolved before treating them as closed.
+
+## SSH remote build slots (v0.3.0)
+
+Remote build budget separate from local build slots, example capacity
+10. Snapshot includes `remote_build`: capacity, used, free,
+placement_policy, host health, slots with clickable job/host/worktree/
+artifact/log/checkpoint/stale detail. Policy selector persists via
+`setPlacementPolicy` -> `governor.py set-placement-policy`.
+Policies: remote_first, local_first, remote_only, local_only;
+per-job enqueue override `placementPolicy`.
