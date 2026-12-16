@@ -166,3 +166,6 @@ placement consumes local build/total only. Heartbeat with
 Quick status/read checks are exempt. P1 emergency work may run first
 but records the slot immediately after.
 
+
+
+Work distribution (v0.3.2): agent sessions are light/local, Light/Total capacity 25 with VM load guard. Remote build capacity 10 is only actual compile/test/OTA/flash/deploy/remote-SSH execution; local build 3. Light session: `governor.py remote-lease --id <item> --kind <kind>` before execution, `remote-release` after. Labels: Build remote x/10 | local y/3, Light a/25, Total b/25.

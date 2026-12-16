@@ -52,23 +52,25 @@ STANDING_LINE = (
     "prose only as short labels, captions, and footnotes; convert prose findings into "
     "charts/tables rather than embedding paragraphs."
 )
-# Pre-approved local port pool (v0.2.5). Approval cards grant "Always allow"
-# per host+port with no all-ports grant, so local servers must stay inside a
-# small range the user approved once. Edit PORT_POOL to your approved range.
-PORT_POOL = "45211-45220"
-PORT_LINE = (
-    f"Local server ports: use only the pre-approved localhost port pool "
-    f"{PORT_POOL} for any local server, preview, or test harness. Never "
-    f"random or framework-default ports; if every pool port is busy, use "
-    f"file-based rendering instead of prompting for a new port approval. "
-    f"Concurrent workers take distinct ports from the pool."
-)
 CHART_VERIFY_LINE = (
     "Chart verification (Pete, Nov 27, 2026): legibility is NOT verification. Every chart, "
     "gauge, bar, or plot must be verified numerically before the build is reported done — "
     "each plotted value, threshold line, and bar length checked against its own axis and "
     "labels from the source numbers, with a screenshot of the chart itself as evidence. "
     "Any misplaced value is a failed build."
+)
+PORT_LINE = (
+    "Local server ports (Pete, Dec 12 and Dec 15, 2026): use only pre-approved "
+    "localhost ports 45211-45220 for any local server, preview, or test harness. "
+    "Never random or framework-default ports; if all ten are busy, use file-based "
+    "rendering instead of prompting Pete for a new port approval."
+)
+WORK_DISTRIBUTION_LINE = (
+    "Work distribution (Pete, Dec 16, 2026): agent sessions are light/local "
+    "(25 total); remote_build is only actual compile/test/OTA/flash/deploy/remote-SSH "
+    "execution on Prometheus (10 slots), local build 3. A light session leases a "
+    "remote slot with governor.py remote-lease --id <item> --kind <kind> immediately "
+    "before execution and remote-release immediately after; session remains light."
 )
 DIRECT_BUILD_LINE = (
     "Direct build/OTA rule (Pete, Dec 16, 2026): any compile, build, test gate, "
@@ -78,7 +80,7 @@ DIRECT_BUILD_LINE = (
     "Heartbeat while running and close done/fail. Quick status/read checks exempt; "
     "P1 emergency records the slot immediately after."
 )
-FIX_BLOCK = f"\n\n## Standing instruction\n\n{STANDING_LINE}\n\n{PORT_LINE}\n\n{CHART_VERIFY_LINE}\n\n{DIRECT_BUILD_LINE}\n"
+FIX_BLOCK = f"\n\n## Standing instruction\n\n{STANDING_LINE}\n\n{CHART_VERIFY_LINE}\n\n{PORT_LINE}\n\n{DIRECT_BUILD_LINE}\n\n{WORK_DISTRIBUTION_LINE}\n"
 
 ARTIFACT_TYPES = {
     "artifact", "ui", "page", "webpage", "web-page", "dashboard", "tracker",
@@ -139,13 +141,19 @@ def has_standing_line(text: str) -> bool:
     return _normalize(STANDING_LINE) in _normalize(text)
 
 
+def has_chart_line(text: str) -> bool:
+    return _normalize(CHART_VERIFY_LINE) in _normalize(text)
+
+
 def lint_text(text: str, force: Optional[bool] = None) -> Tuple[bool, str]:
     in_scope, why = classify(text, force)
     if not in_scope:
         return True, f"out of scope ({why})"
-    if has_standing_line(text):
-        return True, f"ok ({why})"
-    return False, f"in scope ({why}) but missing the user's standing artifact instruction"
+    if not has_standing_line(text):
+        return False, f"in scope ({why}) but missing the user's standing artifact instruction"
+    if not has_chart_line(text):
+        return False, f"in scope ({why}) but missing the chart verification rule (Nov 27, 2026)"
+    return True, f"ok ({why})"
 
 
 def lint_file(path, force: Optional[bool] = None) -> Tuple[bool, str]:
@@ -157,14 +165,20 @@ def fix_file(path, force: Optional[bool] = None) -> bool:
     """Append the standing block if missing. Returns True if the file was changed.
 
     Appending keeps the user's own style words (already in the body) ahead of the
-    standing line, per AGENTS.md §2 ordering.
+    standing line, per AGENTS.md §2 ordering. A brief that has the old standing
+    block but not the chart verification line gets just that line appended.
     """
     p = Path(path)
     text = p.read_text(encoding="utf-8")
     ok, _ = lint_text(text, force)
     if ok:
         return False
-    p.write_text(text.rstrip("\n") + FIX_BLOCK, encoding="utf-8")
+    if not has_standing_line(text):
+        p.write_text(text.rstrip("\n") + FIX_BLOCK, encoding="utf-8")
+    else:
+        p.write_text(
+            text.rstrip("\n") + f"\n\n{CHART_VERIFY_LINE}\n", encoding="utf-8"
+        )
     return True
 
 

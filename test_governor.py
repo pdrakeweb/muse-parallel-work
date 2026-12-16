@@ -44,8 +44,8 @@ class GovernorCase(unittest.TestCase):
             text = f.read()
         for old, new in (("build_slots: 3", "build_slots: 1"),
                          ("build_slots: 2", "build_slots: 1"),
-                         ("light_slots: 9", "light_slots: 4"),
-                         ("total_workers: 10", "total_workers: 5"),
+                         ("light_slots: 25", "light_slots: 4"), ("light_slots: 9", "light_slots: 4"),
+                         ("total_workers: 25", "total_workers: 5"), ("total_workers: 10", "total_workers: 5"),
                          ("loadavg_threshold: 15.0",
                           "loadavg_threshold: 12.0"),
                          ("capacity: 10", "capacity: 0")):
@@ -1949,7 +1949,7 @@ class TestRemoteBuild(GovernorCase):
         self.assertEqual(u["remote_build"], 10)
         self.assertEqual(u["build"], 3)
         self.assertEqual(u["total"], 3)
-        self.assertIn("local build 3/3, remote build 10/10",
+        self.assertIn("Build remote 10/10 | local 3/3",
                       gov.status_text(self.store, now=T0, load1=0.1))
 
     def test_direct_ota_records_remote_slot_only(self):
@@ -1967,3 +1967,35 @@ class TestRemoteBuild(GovernorCase):
         gov.do_remote_heartbeat(self.store, out["id"], "uploading", now=T0 + 5)
         gov.do_close(self.store, out["id"], "done", now=T0 + 10)
         self.assertEqual(gov.remote_status(self.store)["used"], 0)
+
+
+class TestWorkDistribution(TestRemoteBuild):
+    def test_auto_classification_agent_light_execution_build(self):
+        self.assertEqual(gov.classify_resource("IRK page design"), "light")
+        self.assertEqual(gov.classify_resource("Wear verification"), "light")
+        self.assertEqual(gov.classify_resource("Compile firmware"), "build")
+        a=self.enqueue("Research compile options")["id"]
+        self.assertEqual(self.items()[a]["resource"], "light")
+    def test_light_session_transient_remote_lease(self):
+        a=self.enqueue("Page implementation")["id"]; self.admit(); gov.do_started(self.store,a,"w",now=T0)
+        out=gov.do_remote_lease(self.store,a,"test",now=T0+1)
+        self.assertTrue(out["leased"]); self.assertEqual(out["resource"],"light")
+        u=gov.usage(self.items(),None,self.store.limits)
+        self.assertEqual((u["light"],u["total"],u["remote_build"]),(1,1,1))
+        self.assertTrue(gov.remote_status(self.store,now=T0+1)["slots"][0]["lease"])
+        gov.do_remote_release(self.store,a,now=T0+2)
+        self.assertEqual(gov.remote_status(self.store)["used"],0)
+        self.assertEqual(self.items()[a]["resource"],"light")
+    def test_migration_and_load_guard_and_25(self):
+        a=self.enqueue("Proxy health rendering",resource="build")["id"]; self.admit()
+        self.assertEqual(self.items()[a]["placement"],"remote")
+        out=gov.do_migrate_work_distribution(self.store,now=T0+1)
+        self.assertEqual(out["migrated"],[a]); self.assertEqual(self.items()[a]["resource"],"light")
+        self.assertIsNone(self.items()[a]["placement"])
+        self.store.limits["budgets"].update(light_slots=25,total_workers=25)
+        self.store.limits["circuit_breaker"]["light_loadavg_threshold"]=12.0
+        ids=[self.enqueue("agent %d"%i,resource="light")["id"] for i in range(24)]
+        self.assertEqual(self.admit(load1=13.0)["admitted"],[])
+        admitted=self.admit(load1=1.0)["admitted"]
+        self.assertEqual(len(admitted),24)
+        self.assertIn("Light 25, Total 25",gov.status_text(self.store,now=T0,load1=1))

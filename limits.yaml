@@ -21,9 +21,9 @@
 # The governor reads this file with a tiny built-in parser: keep it flat,
 # two levels, `key: value`, no lists or nesting beyond what you see here.
 budgets:
-  build_slots: 1
-  light_slots: 4
-  total_workers: 5
+  build_slots: 3
+  light_slots: 25
+  total_workers: 25
 aging:
   promote_after_minutes: 60
   cap_class: P2
@@ -35,7 +35,8 @@ lock_steal:
   floor_seconds: 5
   min_samples: 5
 circuit_breaker:
-  loadavg_threshold: 5.0
+  loadavg_threshold: 15.0
+  light_loadavg_threshold: 12.0
 reservations:
   admitted_stale_minutes: 5
   running_absent_minutes: 10

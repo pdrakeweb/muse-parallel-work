@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.3.1"
+version: "0.3.2"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -56,7 +56,7 @@ description: >
   remote_build budget (example 10 slots on a build host), tiered
   placement policy remote_first/local_first/remote_only/local_only,
   per-job override, local fallback, slot heartbeat/stale reporting,
-  and clickable governor-artifact detail. Version 0.3.1 adds the
+  and clickable governor-artifact detail. Version 0.3.2: agent sessions light/local, total/light 25 with load guard; remote_build 10 only actual compile/test/OTA/flash/deploy/remote-SSH execution via transient remote-lease/release; local build 3; labels Build remote | local, Light, Total. Version 0.3.1 adds the
   direct build/OTA rule: single chat-agent-direct commands record a
   slot via `direct-build` before execution; remote consumes
   remote_build only (10 remote + 3 local example).
@@ -976,3 +976,6 @@ placement consumes local build/total only. Heartbeat with
 Quick status/read checks are exempt. P1 emergency work may run first
 but records the slot immediately after.
 
+
+
+Work distribution (v0.3.2): agent sessions are light/local, Light/Total capacity 25 with VM load guard. Remote build capacity 10 is only actual compile/test/OTA/flash/deploy/remote-SSH execution; local build 3. Light session: `governor.py remote-lease --id <item> --kind <kind>` before execution, `remote-release` after. Labels: Build remote x/10 | local y/3, Light a/25, Total b/25.

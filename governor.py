@@ -417,6 +417,24 @@ def is_urgent(item):
     return item.get("urgent") in URGENT_CATEGORIES
 
 
+LIGHT_WORK_WORDS = ("research", "planning", "plan ", "design", "mockup", "ui prep", "diagnos", "verification", "verify", "check", "prep", "rendering", "recovery", "fix", "implementation", "implement", "page", "calibration", "enrollment", "setup", "notification", "ha ")
+BUILD_EXECUTION_PREFIXES = ("compile", "build ", "test ", "ota ", "flash ", "deploy ", "remote ssh", "remote-ssh")
+
+def classify_resource(title, brief_text=None):
+    """Agent sessions are light/local by default. Only an item whose
+    own work is actual compile/test/OTA/flash/deploy/remote-SSH
+    execution is build; coding/research/UI/HA work stays light and
+    leases a remote slot only while executing a build command."""
+    t = (title or "").strip().lower()
+    if any(w in t for w in LIGHT_WORK_WORDS):
+        return "light"
+    if t.startswith(BUILD_EXECUTION_PREFIXES):
+        return "build"
+    return "light"
+
+def has_remote_lease(item):
+    return bool(item.get("remote_lease_slot"))
+
 def remote_config(limits):
     cfg = dict(limits.get("remote_build", {}) or {})
     cfg.setdefault("capacity", 0)
@@ -456,6 +474,9 @@ def _release_remote_slot(item):
         item["last_remote_slot"] = item.get("remote_slot")
     item["placement"] = None
     item["remote_slot"] = None
+    item["remote_lease_slot"] = None
+    item["remote_lease_kind"] = None
+    item["remote_lease_at"] = None
 
 
 def remote_status(store, snapshot=None, now=None):
@@ -467,10 +488,10 @@ def remote_status(store, snapshot=None, now=None):
     used = 0
     by_slot = {}
     for it in store.state["items"].values():
-        if it.get("placement") == "remote" and it["state"] in ("admitted", "running"):
+        slot = it.get("remote_slot") if it.get("placement") == "remote" else it.get("remote_lease_slot")
+        if slot and it["state"] in ("admitted", "running"):
             used += 1
-            if it.get("remote_slot"):
-                by_slot[int(it["remote_slot"])] = it
+            by_slot[int(slot)] = it
     stale_min = float(cfg.get("stale_minutes", 15))
     for n in range(1, capacity + 1):
         it = by_slot.get(n)
@@ -486,7 +507,9 @@ def remote_status(store, snapshot=None, now=None):
             "log_path": it.get("remote_log_path"),
             "checkpoint_state": it.get("remote_checkpoint_state"),
             "direct_build": bool(it.get("direct_build")),
-            "direct_kind": it.get("direct_kind"),
+            "direct_kind": it.get("direct_kind") or it.get("remote_lease_kind"),
+            "lease": bool(it.get("remote_lease_slot")),
+            "resource": it.get("resource"),
             "checkpoint_age_s": None if hb is None else max(0, int(now - hb)),
             "stale": bool(hb is not None and now - hb > stale_min * 60),
         })
@@ -527,6 +550,8 @@ def usage(items, snapshot, limits, exclude_urgent=False):
             if it.get("placement") == "remote":
                 u["remote_build"] += 1
                 continue
+            if has_remote_lease(it):
+                u["remote_build"] += 1
             if is_urgent(it) and exclude_urgent:
                 continue
             u[it["resource"]] += 1
@@ -1225,7 +1250,7 @@ def _with_constrained_fix(text, limits):
     return text.rstrip("\n") + constrained_fix_block(limits) + "\n"
 
 
-def do_enqueue(store, title, cls="P3", resource="light", owner_chat_id=None,
+def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
                owner_chat_name=None, brief_text=None, brief_file=None,
                resume_pointer=None, depends_on=None, idempotency_key=None,
                tracker_ref=None, constrained=False, urgent=None,
@@ -1236,8 +1261,10 @@ def do_enqueue(store, title, cls="P3", resource="light", owner_chat_id=None,
     now = time.time() if now is None else now
     if cls not in CLASS_RANK or cls == "P1":
         raise GovernorError("class must be P2, P3 or P4 (P1 bypasses the queue)")
-    if resource not in ("build", "light"):
-        raise GovernorError("resource must be build or light")
+    if resource not in ("build", "light", "auto"):
+        raise GovernorError("resource must be build, light or auto")
+    if resource == "auto":
+        resource = classify_resource(title)
     if placement_policy is not None and placement_policy not in PLACEMENT_POLICIES:
         raise GovernorError("placement_policy must be one of: %s"
                             % ", ".join(PLACEMENT_POLICIES))
@@ -1375,7 +1402,8 @@ def do_enqueue(store, title, cls="P3", resource="light", owner_chat_id=None,
             "urgent": urgent,
             "placement_policy": placement_policy,
             "placement": None, "remote_host": remote_host,
-            "remote_slot": None, "remote_worktree": None,
+            "remote_slot": None, "remote_lease_slot": None,
+            "remote_lease_kind": None, "remote_lease_at": None, "remote_worktree": None,
             "remote_artifact_dir": None, "remote_log_path": None,
             "remote_checkpoint_at": None, "remote_checkpoint_state": None,
             "fanout": int(fanout) if _bundle == "self" else 1,
@@ -1641,10 +1669,9 @@ def do_admit(store, snapshot, now=None, load1=None,
             it["attempts"] += 1
             it["placement"] = placement if it["resource"] == "build" else None
             if placement == "remote":
-                used_slots = {int(x["remote_slot"]) for x in items.values()
-                              if x.get("placement") == "remote"
-                              and x["state"] in ("admitted", "running")
-                              and x.get("remote_slot")}
+                used_slots = {int(x.get("remote_slot") or x.get("remote_lease_slot")) for x in items.values()
+                              if x["state"] in ("admitted", "running")
+                              and (x.get("remote_slot") or x.get("remote_lease_slot"))}
                 slot = next((n for n in range(1, remote_capacity + 1)
                              if n not in used_slots), None)
                 it["remote_slot"] = slot
@@ -1719,7 +1746,8 @@ def do_admit(store, snapshot, now=None, load1=None,
                     continue
                 _admit(it, False, place)
             else:
-                if breaker or it["resource"] in block_resources:
+                light_threshold = float(lim(store.limits, "circuit_breaker", "light_loadavg_threshold", threshold))
+                if breaker or load1 > light_threshold or it["resource"] in block_resources:
                     continue
                 if not fits(it, u_norm, store.limits):
                     continue
@@ -1858,14 +1886,14 @@ def do_remote_heartbeat(store, item_id, state=None, now=None):
         it = store.state["items"].get(item_id)
         if it is None:
             raise GovernorError("unknown item %s" % item_id)
-        if it.get("placement") != "remote":
-            raise GovernorError("item %s is not remote-placed" % item_id)
+        if it.get("placement") != "remote" and not has_remote_lease(it):
+            raise GovernorError("item %s is not remote-placed or leased" % item_id)
         it["remote_checkpoint_at"] = now
         it["remote_checkpoint_state"] = state
         _emit(store, "remote_heartbeat", it, now, {"state": state})
         store.state["updated_at"] = now_iso(now)
         store.save_state()
-        return {"id": item_id, "remote_slot": it.get("remote_slot"),
+        return {"id": item_id, "remote_slot": it.get("remote_slot") or it.get("remote_lease_slot"),
                 "checkpoint_at": now_iso(now), "state": state}
     finally:
         store.release_lock()
@@ -1919,6 +1947,59 @@ def do_direct_build(store, title, kind="build", cls="P2", owner_chat_id=None,
             "remote_build": remote_status(store, snapshot, now)}
 
 
+def do_remote_lease(store, item_id, kind="build", now=None):
+    if kind not in DIRECT_BUILD_KINDS:
+        raise GovernorError("lease kind must be one of: %s" % ", ".join(DIRECT_BUILD_KINDS))
+    now = time.time() if now is None else now
+    store.acquire_lock()
+    try:
+        it = store.state["items"].get(item_id)
+        if it is None: raise GovernorError("unknown item %s" % item_id)
+        if it["state"] not in ("admitted", "running"):
+            raise GovernorError("item %s is %s, not active" % (item_id, it["state"]))
+        if it.get("placement") == "remote" or has_remote_lease(it):
+            return {"id": item_id, "leased": True, "remote_slot": it.get("remote_slot") or it.get("remote_lease_slot"), "kind": it.get("remote_lease_kind") or kind, "resource": it["resource"]}
+        cfg = remote_config(store.limits); capacity = int(cfg.get("capacity", 0))
+        if not cfg.get("available") or capacity <= 0:
+            return {"id": item_id, "leased": False, "reason": "remote unavailable", "resource": it["resource"]}
+        used = {int(x.get("remote_slot") or x.get("remote_lease_slot")) for x in store.state["items"].values() if x["state"] in ("admitted","running") and (x.get("remote_slot") or x.get("remote_lease_slot"))}
+        slot = next((n for n in range(1, capacity+1) if n not in used), None)
+        if slot is None:
+            return {"id": item_id, "leased": False, "reason": "remote build slots full", "resource": it["resource"]}
+        it["remote_lease_slot"] = slot; it["remote_lease_kind"] = kind; it["remote_lease_at"] = now
+        it["remote_host"] = it.get("remote_host") or cfg.get("host_name")
+        _emit(store, "remote_lease", it, now, {"kind": kind, "slot": slot})
+        store.state["updated_at"] = now_iso(now); store.save_state()
+        return {"id": item_id, "leased": True, "remote_slot": slot, "kind": kind, "resource": it["resource"], "host": it["remote_host"]}
+    finally: store.release_lock()
+
+def do_remote_release(store, item_id, now=None):
+    now = time.time() if now is None else now
+    store.acquire_lock()
+    try:
+        it = store.state["items"].get(item_id)
+        if it is None: raise GovernorError("unknown item %s" % item_id)
+        slot = it.get("remote_lease_slot")
+        it["remote_lease_slot"] = None; it["remote_lease_kind"] = None; it["remote_lease_at"] = None
+        _emit(store, "remote_release", it, now, {"slot": slot})
+        store.state["updated_at"] = now_iso(now); store.save_state()
+        return {"id": item_id, "released": bool(slot), "remote_slot": slot, "resource": it["resource"]}
+    finally: store.release_lock()
+
+def do_migrate_work_distribution(store, now=None):
+    """Convert active non-direct build sessions that are agent work to
+    light/local; they lease remote slots only for build execution."""
+    now = time.time() if now is None else now; migrated=[]
+    store.acquire_lock()
+    try:
+        for it in store.state["items"].values():
+            if it["state"] in ("admitted","running") and it.get("resource")=="build" and not it.get("direct_build") and classify_resource(it.get("title"))=="light":
+                _release_remote_slot(it); it["resource"]="light"; migrated.append(it["id"])
+                _emit(store, "work_distribution_migration", it, now, {"resource":"light"})
+        store.state["updated_at"]=now_iso(now); store.save_state()
+        return {"migrated": migrated, "count": len(migrated)}
+    finally: store.release_lock()
+
 def do_close(store, item_id, outcome, error=None, now=None):
     now = time.time() if now is None else now
     store.acquire_lock()
@@ -1952,19 +2033,21 @@ def status_text(store, now=None, load1=None):
     limits = store.limits
     items = store.state["items"]
     u = usage(items, None, limits)
+    rs = remote_status(store, None, now)
     lines = []
     lines.append("Parallelism governor status (%s)" % now_iso(now))
-    lines.append("Limits: local build %d, light %d, local total %d, urgent %d | load1 %.2f "
-                 "(circuit breaker at %.1f) | aging +1 class per %s min, cap %s"
-                 % (lim(limits, "budgets", "build_slots", 1),
+    lines.append("Limits: Build remote %d | local %d, Light %d, Total %d, urgent %d | load1 %.2f "
+                 "(light guard %.1f, circuit breaker at %.1f) | aging +1 class per %s min, cap %s"
+                 % (rs["capacity"],
+                    lim(limits, "budgets", "build_slots", 1),
                     lim(limits, "budgets", "light_slots", 4),
                     lim(limits, "budgets", "total_workers", 5),
                     lim(limits, "budgets", "urgent_slots", 0),
                     load1,
+                    float(lim(limits, "circuit_breaker", "light_loadavg_threshold", 12.0)),
                     float(lim(limits, "circuit_breaker", "loadavg_threshold", 5.0)),
                     lim(limits, "aging", "promote_after_minutes", 60),
                     lim(limits, "aging", "cap_class", "P2")))
-    rs = remote_status(store, None, now)
     lines.append("Remote build: %d/%d used, %d free | policy %s | host %s %s"
                  % (rs["used"], rs["capacity"], rs["free"],
                     rs["placement_policy"], rs["host"]["name"],
@@ -1975,16 +2058,16 @@ def status_text(store, now=None, load1=None):
                     "IN FORCE" if gates.get("interim_cap_in_force") else "retired"))
     active = [it for it in items.values() if it["state"] in ("admitted", "running")]
     active.sort(key=lambda it: (it["state"], it.get("started_at") or 0))
-    lines.append("Running/admitted (%d workers: local build %d/%d, remote build %d/%d, light %d/%d, local total %d/%d, urgent %d/%d):"
-                 % (len(active), u["build"], lim(limits, "budgets", "build_slots", 1),
-                    u["remote_build"], rs["capacity"],
+    lines.append("Running/admitted (%d workers: Build remote %d/%d | local %d/%d, Light %d/%d, Total %d/%d, urgent %d/%d):"
+                 % (len(active), u["remote_build"], rs["capacity"],
+                    u["build"], lim(limits, "budgets", "build_slots", 1),
                     u["light"], lim(limits, "budgets", "light_slots", 4),
                     u["total"], lim(limits, "budgets", "total_workers", 5),
                     u["urgent"], lim(limits, "budgets", "urgent_slots", 0)))
     for it in active:
         since = it.get("started_at") or it.get("admitted_at") or now
         tag = " URGENT:%s" % it["urgent"] if is_urgent(it) else ""
-        place = (" remote slot %s" % it.get("remote_slot")) if it.get("placement") == "remote" else (" local" if it["resource"] == "build" else "")
+        place = (" remote slot %s" % it.get("remote_slot")) if it.get("placement") == "remote" else ((" remote-lease:%s slot %s" % (it.get("remote_lease_kind"), it.get("remote_lease_slot"))) if has_remote_lease(it) else (" local" if it["resource"] == "build" else ""))
         direct = " direct:%s" % it.get("direct_kind") if it.get("direct_build") else ""
         lines.append("  - [%s %s %s%s%s%s] %s — %s — %d min — %s"
                      % (it["state"], it["class"], it["resource"], place, direct, tag,
@@ -2056,7 +2139,7 @@ def main(argv=None):
     p = sub.add_parser("enqueue")
     p.add_argument("--title", required=True)
     p.add_argument("--class", dest="cls", default="P3", choices=["P2", "P3", "P4"])
-    p.add_argument("--resource", default="light", choices=["build", "light"])
+    p.add_argument("--resource", default="auto", choices=["build", "light", "auto"], help="auto: agent session light/local; build only actual execution")
     p.add_argument("--owner-chat-id")
     p.add_argument("--owner-chat-name")
     p.add_argument("--brief-text")
@@ -2196,6 +2279,11 @@ def main(argv=None):
     p.add_argument("--worker", default="direct:chat")
     p.add_argument("--placement-policy", choices=list(PLACEMENT_POLICIES), default=None)
     p.add_argument("--snapshot")
+    p = sub.add_parser("remote-lease", help="lease one remote build slot for actual execution; agent session remains light/local")
+    p.add_argument("--id", required=True); p.add_argument("--kind", default="build", choices=list(DIRECT_BUILD_KINDS))
+    p = sub.add_parser("remote-release", help="release transient remote build lease")
+    p.add_argument("--id", required=True)
+    sub.add_parser("migrate-work-distribution")
     sub.add_parser("status")
     sub.add_parser("remote-status")
     p = sub.add_parser("set-placement-policy")
@@ -2318,6 +2406,12 @@ def main(argv=None):
                 brief_text=args.brief_text, worker=args.worker,
                 placement_policy=args.placement_policy,
                 snapshot=_load_snapshot(args.snapshot))))
+        elif args.cmd == "remote-lease":
+            print(json.dumps(do_remote_lease(store, args.id, args.kind)))
+        elif args.cmd == "remote-release":
+            print(json.dumps(do_remote_release(store, args.id)))
+        elif args.cmd == "migrate-work-distribution":
+            print(json.dumps(do_migrate_work_distribution(store)))
         elif args.cmd == "status":
             load_override = os.environ.get("GOVERNOR_LOAD1")
             print(status_text(store,
