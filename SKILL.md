@@ -1,6 +1,6 @@
 ---
 name: "muse-parallel-work"
-version: "0.3.5"
+version: "0.3.6"
 license: MIT
 description: >
   Manage parallel sub-agent work on a shared machine so batch work never
@@ -82,6 +82,8 @@ description: >
   before any write (chat id/name, explicit `--system-owner
   janitor|refill`, or brief-frontmatter owner), admission sanity flags
   invalid/mismatched owners, and `set-owner` retrofits live items.
+  Version 0.3.6 fixes lost writes between concurrent processes, lock
+  release after a steal, and rebuild after a torn log line.
   Includes the AGENTS.md template that teaches agents the rules, plus a
   templates pack (janitor cron body, refill cron body, install
   checklist).
@@ -432,7 +434,7 @@ valid — `--fix` appends standing rules but never invents an owner.
 - An `admitted` item never started within the stale-reservation TTL
   (5 min) returns to `queued` and its budgets are released.
 - `state.json` torn or unparsable → rebuild from `queue.jsonl` (damage is
-  bounded to a torn final line; `state.prev.json` is the fallback).
+  bounded to the torn line; `state.prev.json` is the fallback).
 - A lock older than the steal threshold — max(5 s floor, 10x the
   measured p95 pass duration) once 5+ passes are measured — is presumed
   abandoned and may be stolen. A waiter whose wait budget expires before
@@ -972,7 +974,7 @@ The full sequence, with verification at each step, is
    `metrics.jsonl` on first use.
 3. Tune `limits.yaml` per the procedure above.
 4. Verify: `cd <governor-dir> && python3 -m unittest test_governor`
-   (164 tests) and `python3 governor.py status`.
+   (169 tests) and `python3 governor.py status`.
 5. Paste the filled-in `AGENTS-TEMPLATE.md` section into your AGENTS.md.
    Operate under the interim cap + governor procedure together from here
    on; the cap remains in force for chat dispatch through every later
@@ -998,7 +1000,7 @@ The full sequence, with verification at each step, is
 | `governor.py` | The reference implementation (stdlib-only Python 3). |
 | `brief_lint.py` | Rejects governor briefs whose output becomes an artifact/UI but lack the user's standing artifact instruction; `--fix` appends it. |
 | `test_brief_lint.py` | Unittest suite for brief_lint.py. |
-| `test_governor.py` | 164-test unittest suite for governor.py. |
+| `test_governor.py` | 169-test unittest suite for governor.py. |
 | `templates/governor-queue-artifact.md` | Governor Queue artifact definition: budget labels/bars, direct-build and lease rendering, numeric verification. |
 | `limits.yaml` | Template limits with tuning guidance. |
 | `DESIGN.md` | The full design and decision record, incl. the council-modifications addendum and the v0.2.0 status correction. |
