@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.6
+
+- Lost writes: a process loaded `state.json` before taking the lock, so
+  the later of two overlapping writers saved a stale copy and dropped
+  the other's item. State is now re-read once the lock is held.
+- Lock release after a steal: a holder that overran the steal threshold
+  deleted the new holder's lock when it finished. Locks now carry a
+  token, and release removes only its own. A steal also puts back a lock
+  that another waiter has just retaken.
+- Torn log line: a crash mid-append no longer swallows the next event,
+  and `rebuild` skips a bad line instead of ignoring everything after it.
+- `enqueue --fanout N --tracker-ref X` keeps the tracker ref on the
+  bundle parent.
+- 5 new tests; 184 in the suite. No migration: `state.json`,
+  `queue.jsonl` and `limits.yaml` are unchanged.
+
 ## 0.3.5
 
 - Dispatch-owner strictness: `enqueue` and `direct-build` fail fast —

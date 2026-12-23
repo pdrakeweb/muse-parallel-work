@@ -1765,6 +1765,7 @@ class TestCircuitBreakerAndSanity(GovernorCase):
         iid2 = self.enqueue("will lose owner")["id"]
         self.items()[iid2]["owner_chat_id"] = None
         self.items()[iid2]["owner_chat_name"] = None
+        self.store.save_state()
         self.assertEqual(gov.sanity_check(self.store, self.items()[iid2]),
                          "missing owner")
         iid3 = self.enqueue("tiny brief", brief_text="# only a title\n",
@@ -2008,6 +2009,7 @@ class TestAbsentWorkerReconcile(GovernorCase):
         iid = self._running(title="direct ota", worker="direct:chat")
         self.items()[iid]["direct_build"] = True
         self.items()[iid]["placement"] = "remote"
+        self.store.save_state()
         gov.do_remote_heartbeat(self.store, iid, state="ota running",
                                 now=T0 + 10 * 60)
         for offset in (12 * 60, 61 * 60, 3 * 3600):
@@ -2069,6 +2071,67 @@ class TestAbsentWorkerReconcile(GovernorCase):
         gov.do_close(self.store, iid, "done", now=T0 + 60)
         with self.assertRaises(gov.GovernorError):
             gov.do_worker_heartbeat(self.store, iid, now=T0 + 120)
+
+
+class TestStateLockLogRaces(GovernorCase):
+    """v0.3.6: writers never lose each other's work, locks or log."""
+
+    def _age_lock(self, store):
+        holder = os.path.join(store.lock_dir, "holder.json")
+        with open(holder) as f:
+            data = json.load(f)
+        data["ts"] = time.time() - 3600
+        with open(holder, "w") as f:
+            json.dump(data, f)
+
+    def test_second_process_does_not_lose_first_process_write(self):
+        # Both Stores load state before either takes the lock, as two
+        # overlapping CLI calls do.
+        other = gov.Store(self.dir)
+        a = self.enqueue("from store one")["id"]
+        b = gov.do_enqueue(other, "from store two", now=T0,
+                           brief_text="x", owner_chat_id="c1")["id"]
+        with open(self.store.state_path) as f:
+            on_disk = json.load(f)["items"]
+        self.assertIn(a, on_disk)
+        self.assertIn(b, on_disk)
+
+    def test_release_after_steal_keeps_new_holders_lock(self):
+        self.store.acquire_lock()
+        self._age_lock(self.store)
+        thief = gov.Store(self.dir)
+        thief.acquire_lock(wait_seconds=1)
+        self.store.release_lock()  # the original holder finally finishes
+        self.assertTrue(os.path.isdir(thief.lock_dir))
+        thief.release_lock()
+        self.assertFalse(os.path.isdir(thief.lock_dir))
+
+    def test_steal_puts_back_a_lock_that_was_just_retaken(self):
+        # Two waiters judge the same lock stale; the slower one must not
+        # remove the lock the faster one has since taken.
+        self.store.acquire_lock()
+        self._age_lock(self.store)
+        slow = gov.Store(self.dir)
+        seen = slow._read_holder()
+        fast = gov.Store(self.dir)
+        fast.acquire_lock(wait_seconds=1)
+        self.assertFalse(slow._steal_lock(seen))
+        self.assertEqual(slow._read_holder()["token"], fast._lock_token)
+        fast.release_lock()
+        self.assertFalse(os.path.isdir(fast.lock_dir))
+
+    def test_torn_line_mid_log_does_not_truncate_rebuild(self):
+        a = self.enqueue("before the crash")["id"]
+        with open(self.store.queue_path, "a") as f:
+            f.write('{"event": "enqueue", "item": {"id": "torn')  # no newline
+        b = self.enqueue("after the crash")["id"]
+        self.store.rebuild()
+        self.assertIn(a, self.items())
+        self.assertIn(b, self.items())
+
+    def test_fanout_keeps_tracker_ref_on_parent(self):
+        out = self.enqueue("fan", fanout=2, tracker_ref="42")
+        self.assertEqual(self.items()[out["id"]]["tracker_ref"], 42)
 
 
 if __name__ == "__main__":
@@ -2331,9 +2394,11 @@ class TestDispatchOwner(GovernorCase):
         item["owner_chat_name"] = None
         item["last_sanity_error"] = "missing owner"
         item["no_progress_strikes"] = 3
+        self.store.save_state()
         out = gov.do_set_owner(self.store, iid, owner_chat_id="ha-1",
                                owner_chat_name="Home Assistant", now=T0)
         self.assertEqual(out["owner_chat_id"], "ha-1")
+        item = self.items()[iid]
         self.assertIsNone(item["last_sanity_error"])
         self.assertEqual(item["no_progress_strikes"], 0)
         self.assertIsNone(gov.sanity_check(self.store, item))

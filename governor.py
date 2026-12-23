@@ -350,6 +350,7 @@ class Store:
         self.lock_dir = os.path.join(self.dir, "lock")
         self.limits = load_limits(self.limits_path)
         self._lock_depth = 0
+        self._lock_token = None
         os.makedirs(self.briefs_dir, exist_ok=True)
         for p in (self.queue_path, self.metrics_path):
             if not os.path.exists(p):
@@ -384,8 +385,16 @@ class Store:
         os.replace(tmp, self.state_path)
 
     def append_event(self, event):
+        # A crash mid-append leaves a torn line with no newline. Start on
+        # a fresh line, or this event is glued onto it and lost too.
+        prefix = ""
+        with open(self.queue_path, "rb") as f:
+            if f.seek(0, os.SEEK_END) > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = "\n"
         with open(self.queue_path, "a") as f:
-            f.write(json.dumps(event, sort_keys=True) + "\n")
+            f.write(prefix + json.dumps(event, sort_keys=True) + "\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -399,7 +408,7 @@ class Store:
                 try:
                     events.append(json.loads(line))
                 except json.JSONDecodeError:
-                    break  # torn final line: damage bounded to it (design S10)
+                    continue  # torn line: damage bounded to it (design S10)
         return events
 
     def rebuild(self):
@@ -450,6 +459,37 @@ class Store:
         return max(floor, mult * p95)
 
     # ----- lock -----
+    def _read_holder(self, lock_dir=None):
+        """The lock's {"ts", "token"}, or None when there is no lock."""
+        lock_dir = lock_dir or self.lock_dir
+        try:
+            with open(os.path.join(lock_dir, "holder.json")) as f:
+                data = json.load(f)
+            return {"ts": float(data["ts"]), "token": data.get("token")}
+        except Exception:
+            try:
+                return {"ts": os.path.getmtime(lock_dir), "token": None}
+            except OSError:
+                return None
+
+    def _steal_lock(self, seen):
+        """Remove the stale lock described by `seen`. Another waiter may
+        have stolen and retaken it since, so move it aside, check it is
+        the one judged stale, and put it back if it is not."""
+        grave = "%s.stale.%s" % (self.lock_dir, uuid.uuid4().hex)
+        try:
+            os.rename(self.lock_dir, grave)
+        except OSError:
+            return False
+        if self._read_holder(grave) != seen:
+            try:
+                os.rename(grave, self.lock_dir)
+                return False
+            except OSError:
+                pass  # a third process already holds a new lock
+        shutil.rmtree(grave, ignore_errors=True)
+        return True
+
     def acquire_lock(self, wait_seconds=None):
         if self._lock_depth > 0:  # reentrant within one process (fan-out enqueue)
             self._lock_depth += 1
@@ -461,36 +501,42 @@ class Store:
         while True:
             try:
                 os.mkdir(self.lock_dir)
-                with open(os.path.join(self.lock_dir, "holder.json"), "w") as f:
-                    json.dump({"pid": os.getpid(), "ts": time.time()}, f)
-                self._lock_depth = 1
-                return
             except FileExistsError:
-                holder_ts = None
-                try:
-                    with open(os.path.join(self.lock_dir, "holder.json")) as f:
-                        holder_ts = float(json.load(f)["ts"])
-                except Exception:
-                    try:
-                        holder_ts = os.path.getmtime(self.lock_dir)
-                    except OSError:
-                        continue
-                age = time.time() - holder_ts
+                holder = self._read_holder()
+                if holder is None:
+                    continue
+                age = time.time() - holder["ts"]
                 if age > self.steal_threshold():
-                    shutil.rmtree(self.lock_dir, ignore_errors=True)
+                    self._steal_lock(holder)
                     continue
                 if time.time() >= deadline:
                     raise LockBusy(
                         "governor lock held (age %.1fs, steal threshold %.1fs)"
                         % (age, self.steal_threshold()))
                 time.sleep(retry)
+                continue
+            token = uuid.uuid4().hex
+            with open(os.path.join(self.lock_dir, "holder.json"), "w") as f:
+                json.dump({"pid": os.getpid(), "ts": time.time(),
+                           "token": token}, f)
+            self._lock_token = token
+            self._lock_depth = 1
+            # The state was loaded when this Store was built, and another
+            # process may have written since. Re-read it under the lock so
+            # this writer never overwrites that work.
+            self.state = self._load_state()
+            return
 
     def release_lock(self):
         if self._lock_depth > 1:
             self._lock_depth -= 1
             return
         self._lock_depth = 0
-        shutil.rmtree(self.lock_dir, ignore_errors=True)
+        token, self._lock_token = self._lock_token, None
+        holder = self._read_holder()
+        # Overran the steal threshold: the lock is someone else's now.
+        if holder and token is not None and holder["token"] == token:
+            shutil.rmtree(self.lock_dir, ignore_errors=True)
 
 
 # ---------- priority ----------
@@ -1565,7 +1611,8 @@ def do_enqueue(store, title, cls="P3", resource="auto", owner_chat_id=None,
                 system_owner=system_owner,
                 brief_text=resolved_brief_text, brief_file=None,
                 resume_pointer=resume_pointer, depends_on=depends_on,
-                idempotency_key=idempotency_key, fanout=int(fanout), now=now,
+                idempotency_key=idempotency_key, tracker_ref=tracker_ref,
+                fanout=int(fanout), now=now,
                 placement_policy=placement_policy, remote_host=remote_host,
                 _bundle="self", allow_no_brief=allow_no_brief)
             # Root cause of the Oct 24, 2026 incident: this loop used

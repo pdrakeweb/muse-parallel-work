@@ -17,7 +17,7 @@ It has six layers, in adoption order:
    passes against build/light/total budgets, aging so nothing starves, a
    load circuit breaker, and reservations for scheduled jobs. Included
    here as working code (`governor.py`, stdlib-only Python) with a
-   164-test suite, the full design record (`DESIGN.md`), and the
+   169-test suite, the full design record (`DESIGN.md`), and the
    validation procedure (`REPLAY.md`).
 4. **The backlog and refill** — a general Work Tracker (projects
    General/LLMdil, six statuses, workstreams as fields and filters) as
@@ -73,7 +73,7 @@ built from that incident.
    builds; do not resurrect it.
    Measure your host first — vCPUs, RAM, one real build's peak — and
    scale by the arithmetic in the template's comments, not by preference.
-4. Verify: `python3 -m unittest test_governor` (164 tests) and
+4. Verify: `python3 -m unittest test_governor` (169 tests) and
    `python3 governor.py status`.
 5. Paste the filled-in section from `AGENTS-TEMPLATE.md` into the
    AGENTS.md your agent runtime loads. That template carries the dispatch
@@ -136,7 +136,7 @@ this README.
 | `templates/install-checklist.md` | The combined install checklist (governor → tracker → refill → janitor). |
 | `VERSION` | Skill version. |
 | `governor.py` | The reference implementation. |
-| `test_governor.py` | 164 tests covering budgets, promotion order, aging, fan-out, reservations, the breaker, locking, the janitor snapshot, checkpoint heartbeats, checkpoint-line generation, malformed-checkpoint flagging, and the CLI. |
+| `test_governor.py` | 169 tests covering budgets, promotion order, aging, fan-out, reservations, the breaker, locking, the janitor snapshot, checkpoint heartbeats, checkpoint-line generation, malformed-checkpoint flagging, and the CLI. |
 | `limits.yaml` | Template limits with tuning guidance. |
 | `DESIGN.md` | The design and decision record, including the council-modifications addendum. |
 | `REPLAY.md` | The load-replay validation procedure. |

@@ -245,7 +245,7 @@ Done in last 24h: 9 · Failed: 1 · Interrupted/requeued: 1
 | **Stale reservation** | `admitted` with no live agent 5 min after admission → back to `queued`, budgets released. |
 | **Duplicate dispatch** | Enqueue checks `idempotency_key` against queued/running items; a match returns the existing item ("already queued, position N") instead of creating a second. For code work the branch/worktree name is the natural key. |
 | **Stale context** | Worker revalidates brief preconditions at start (base commit, named files, tracker state). Failure → item `stale`, owner chat notified with specifics; nothing runs blind. the user or the owner chat refreshes the brief or cancels. |
-| **Queue corruption** | `state.json` is a cache: torn or unparsable → rebuild from `queue.jsonl` (skipping a torn final line), falling back to `state.prev.json`. The JSONL log itself is append-only, so damage is bounded to the last partial write. |
+| **Queue corruption** | `state.json` is a cache: torn or unparsable → rebuild from `queue.jsonl` (skipping a torn line), falling back to `state.prev.json`. The JSONL log itself is append-only, so damage is bounded to the last partial write. |
 | **Dead lock holder** | Lock older than 60 s is stealable (§6.4). |
 | **Runaway queue** | Janitor reports any item queued >24 h to its owner chat. the user can cancel any item by asking; cancellation is an event in the log, not a file deletion. |
 | **Agent ignores the governor** | Detected after the fact in reconciliation (running workers with no queue item). The item-less worker is left alone (no retroactive kills) but the over-admission is visible in status and attributable to a chat. This is the known enforcement limit (§12). |
